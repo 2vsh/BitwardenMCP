@@ -1,0 +1,52 @@
+# Bitwarden MCP policy. Copy to ~/.bitwarden-mcp/policy.yaml and `chmod 600` it.
+# Keep this file outside any folder your agent can write to: it defines what the agent may access.
+# Anything not matched by a scope below is invisible to the agent.
+version: 1
+
+approval:
+  # Tried in order. "elicitation" = approve/deny prompt inside your MCP client (e.g. Claude Code).
+  # "web" = local page at http://127.0.0.1:<port>, used when the client can't show prompts.
+  channels: [elicitation, web]
+  timeout_seconds: 120          # unanswered requests are denied
+  web:
+    port: 7391
+    open_browser: true
+    # Recommended: require a PIN on the web page, so a local process that finds the URL can't approve.
+    # Generate with:  printf '%s' 'your passphrase' | npx bitwarden-mcp hash-pin
+    # pin_hash: "scrypt$32768$8$1$..."
+
+audit:
+  path: ~/.bitwarden-mcp/audit.jsonl   # append-only, hash-chained, never contains secrets
+
+limits:
+  max_items_per_request: 1        # more than this in one request => manual approval (bulk rule)
+  hard_max_items_per_request: 5   # more than this => refused
+  rate_limit: { max_requests: 30, window_seconds: 3600, on_exceed: manual }
+  reprompt_items: manual          # items with Bitwarden "master password re-prompt" always need approval
+
+search:
+  max_results: 10
+  expose_usernames: false
+
+# First matching scope wins: put specific scopes before general ones.
+scopes:
+  - name: finance-blocked
+    description: Banking is never available to agents.
+    match: { folders: [Finance] }
+    approval: deny
+
+  - name: dev-tools
+    description: Developer accounts the agent can use freely, one at a time.
+    match:
+      folders: [Dev]
+      domains: [github.com, vercel.com, "*.vercel.app"]
+    fields: [username, password, totp]
+    approval: auto
+    rate_limit: { max_requests: 10, window_seconds: 3600, on_exceed: manual }
+    writes: { create: manual, edit: manual, delete: deny }
+
+  - name: staging
+    description: Staging admin logins; ask me each time.
+    match: { names: ["Staging *"] }
+    fields: [username, password]
+    approval: manual
