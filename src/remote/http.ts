@@ -9,6 +9,7 @@ import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from "@modelconte
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { ElicitationChannel } from "../approval/elicitation.js";
 import { ApprovalRouter, type ApprovalChannel } from "../approval/types.js";
+import { GrantStore } from "../approval/grants.js";
 import { withActor, type AuditSink } from "../audit/log.js";
 import { Broker } from "../broker.js";
 import { expandHome, type IdentityConfig, type Policy } from "../config.js";
@@ -22,8 +23,12 @@ export interface RemoteServerOptions {
   policy: Policy;
   vault: VaultBackend;
   audit: AuditSink;
-  /** Channels after in-chat elicitation (e.g. the web approval page). Elicitation is added per session. */
-  fallbackChannels: ApprovalChannel[];
+  /** Non-elicitation channels by name (web, ntfy, telegram). Elicitation is created per session. */
+  channels: Partial<Record<string, ApprovalChannel>>;
+  /** Phone push channels asked alongside the primary channel (policy.approval.push). */
+  alsoNotify?: ApprovalChannel[];
+  /** Shared timed-approval store; each identity gets its own view of it. */
+  grants?: GrantStore;
   version: string;
   log?: (msg: string) => void;
 }
@@ -73,10 +78,11 @@ export function createRemoteApp(opts: RemoteServerOptions) {
   const allowedIps = remote.allowed_client_ips ? blockListFrom(remote.allowed_client_ips) : null;
 
   // One engine per identity, shared by all of its sessions, so rate limits hold across reconnects.
-  const perIdentity = new Map<string, { identity: IdentityConfig; policy: Policy; engine: PolicyEngine }>();
+  const grants = opts.grants ?? new GrantStore();
+  const perIdentity = new Map<string, { identity: IdentityConfig; policy: Policy; engine: PolicyEngine; grants: GrantStore }>();
   for (const identity of identities) {
     const policy = policyForIdentity(opts.policy, identity);
-    perIdentity.set(identity.name, { identity, policy, engine: new PolicyEngine(policy) });
+    perIdentity.set(identity.name, { identity, policy, engine: new PolicyEngine(policy), grants: grants.forOwner(identity.name) });
   }
 
   const provider = new OwnerOAuthProvider({
@@ -194,12 +200,14 @@ export function createRemoteApp(opts: RemoteServerOptions) {
     }
 
     const server = new McpServer({ name: "bitwarden-mcp", version: opts.version }, { capabilities: { tools: {} } });
-    const channels = opts.policy.approval.channels.flatMap((c): ApprovalChannel[] =>
-      c === "elicitation" ? [new ElicitationChannel(server.server)] : opts.fallbackChannels.filter((f) => f.name === c),
-    );
-    const router = new ApprovalRouter(channels, opts.policy.approval.timeout_seconds * 1000);
+    const channels = opts.policy.approval.channels.flatMap((c): ApprovalChannel[] => {
+      if (c === "elicitation") return [new ElicitationChannel(server.server)];
+      const ch = opts.channels[c];
+      return ch ? [ch] : [];
+    });
+    const router = new ApprovalRouter(channels, opts.policy.approval.timeout_seconds * 1000, opts.alsoNotify ?? []);
     const actor = { identity: identityName, client_id: auth.clientId, client_name: auth.extra?.clientName as string | undefined };
-    registerTools(server, new Broker(entry.policy, opts.vault, router, withActor(opts.audit, actor), entry.engine));
+    registerTools(server, new Broker(entry.policy, opts.vault, router, withActor(opts.audit, actor), entry.engine, entry.grants));
 
     const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),

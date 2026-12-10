@@ -42,6 +42,8 @@ const Scope = z
     approval: z.enum(["auto", "manual", "deny"]).default("manual"),
     max_items_per_request: z.number().int().positive().optional(),
     rate_limit: RateLimit.optional(),
+    /** Whether the approver may answer reads in this scope with "approve for N minutes". */
+    allow_grants: z.boolean().default(true),
     /** Write operations on items in this scope. Writes can never be auto-approved. */
     writes: z
       .object({
@@ -101,27 +103,89 @@ const Remote = z
   })
   .strict();
 
+const ChannelName = z.enum(["elicitation", "web", "ntfy", "telegram"]);
+
+const Web = z
+  .object({
+    host: z.literal("127.0.0.1").default("127.0.0.1"),
+    port: z.number().int().min(0).max(65535).default(7391),
+    open_browser: z.boolean().default(true),
+    /** scrypt hash from `bitwarden-mcp hash-pin`. When set, approving on the web page requires the PIN. */
+    pin_hash: z.string().optional(),
+  })
+  .strict();
+
+/** Env var names only: secrets themselves never go in the policy file. */
+const EnvName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/, "must be an environment variable name");
+
+const Ntfy = z
+  .object({
+    server: z.string().url().default("https://ntfy.sh"),
+    /**
+     * Topic the approval notifications are published to. On a public server anyone who knows the
+     * topic name can read it, so use a long random name (at least 20 characters).
+     */
+    topic: z.string().regex(/^[-_A-Za-z0-9]{20,64}$/, "use a random topic name of 20-64 letters, digits, - or _"),
+    /** Topic the phone's Approve/Deny buttons post back to. Must differ from `topic`. */
+    response_topic: z.string().regex(/^[-_A-Za-z0-9]{20,64}$/, "use a random topic name of 20-64 letters, digits, - or _"),
+    /** Env var holding an ntfy access token (tk_...), for servers with access control. */
+    token_env: EnvName.optional(),
+    /** Send item names and the agent's reason in the notification. false sends only the action and item count. */
+    include_details: z.boolean().default(true),
+  })
+  .strict()
+  .refine((n) => n.topic !== n.response_topic, { message: "topic and response_topic must differ", path: ["response_topic"] });
+
+const Telegram = z
+  .object({
+    /** Env var holding the bot token from @BotFather. */
+    bot_token_env: EnvName.default("BWMCP_TELEGRAM_TOKEN"),
+    /** Chat the bot sends approval requests to (your private chat with the bot). */
+    chat_id: z.number().int(),
+    /** Telegram user ids allowed to press Approve. Defaults to chat_id (a private chat's id is the user's id). */
+    allowed_user_ids: z.array(z.number().int()).min(1).optional(),
+    include_details: z.boolean().default(true),
+  })
+  .strict();
+
 export const PolicySchema = z
   .object({
     version: z.literal(1),
     approval: z
       .object({
         /** Ordered list of channels to try. The first one available for the connected client is used. */
-        channels: z.array(z.enum(["elicitation", "web"])).min(1).default(["elicitation", "web"]),
+        channels: z.array(ChannelName).min(1).default(["elicitation", "web"]),
+        /** Phone push channels asked at the same time as the primary channel; the first answer wins. */
+        push: z.array(z.enum(["ntfy", "telegram"])).default([]),
         timeout_seconds: z.number().int().positive().max(3600).default(120),
-        web: z
-          .object({
-            host: z.literal("127.0.0.1").default("127.0.0.1"),
-            port: z.number().int().min(0).max(65535).default(7391),
-            open_browser: z.boolean().default(true),
-            /** scrypt hash from `bitwarden-mcp hash-pin`. When set, approving on the web page requires the PIN. */
-            pin_hash: z.string().optional(),
-          })
+        web: Web.default({ host: "127.0.0.1", port: 7391, open_browser: true }),
+        ntfy: Ntfy.optional(),
+        telegram: Telegram.optional(),
+        /**
+         * "Approve for N minutes": durations the approver can pick for read requests.
+         * A grant covers later reads of the same items and fields (or fewer) until it expires.
+         * Never applies to writes, re-prompt items or rate-limit escalations. [] turns grants off.
+         */
+        grants: z
+          .object({ durations_minutes: z.array(z.number().int().positive().max(480)).max(3).default([15]) })
           .strict()
-          .default({ host: "127.0.0.1", port: 7391, open_browser: true }),
+          .default({ durations_minutes: [15] }),
       })
       .strict()
-      .default({ channels: ["elicitation", "web"], timeout_seconds: 120, web: { host: "127.0.0.1", port: 7391, open_browser: true } }),
+      .superRefine((a, ctx) => {
+        for (const name of ["ntfy", "telegram"] as const) {
+          if ((a.channels.includes(name) || a.push.includes(name)) && !a[name]) {
+            ctx.addIssue({ code: "custom", path: [name], message: `approval.${name} settings are required when "${name}" is used` });
+          }
+        }
+      })
+      .default({
+        channels: ["elicitation", "web"],
+        push: [],
+        timeout_seconds: 120,
+        web: { host: "127.0.0.1", port: 7391, open_browser: true },
+        grants: { durations_minutes: [15] },
+      }),
     audit: z
       .object({ path: z.string().default("~/.bitwarden-mcp/audit.jsonl") })
       .strict()
@@ -156,6 +220,8 @@ export type ScopeConfig = Policy["scopes"][number];
 export type RateLimitConfig = z.infer<typeof RateLimit>;
 export type RemoteConfig = z.infer<typeof Remote>;
 export type IdentityConfig = z.infer<typeof Identity>;
+export type NtfyConfig = z.infer<typeof Ntfy>;
+export type TelegramConfig = z.infer<typeof Telegram>;
 
 export function expandHome(p: string): string {
   return p.startsWith("~/") ? resolve(homedir(), p.slice(2)) : resolve(p);

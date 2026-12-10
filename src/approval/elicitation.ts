@@ -1,5 +1,5 @@
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { describeRequest, UnsupportedChannelError, type ApprovalChannel, type ApprovalRequest, type ApprovalResult } from "./types.js";
+import { describeRequest, grantLabel, UnsupportedChannelError, type ApprovalChannel, type ApprovalRequest, type ApprovalResult } from "./types.js";
 
 /**
  * Asks the human through the MCP client's own UI (MCP "elicitation"). The form is
@@ -14,7 +14,10 @@ export class ElicitationChannel implements ApprovalChannel {
     return !!this.server.getClientCapabilities()?.elicitation;
   }
 
-  async request(req: ApprovalRequest, timeoutMs: number): Promise<ApprovalResult> {
+  async request(req: ApprovalRequest, timeoutMs: number, signal?: AbortSignal): Promise<ApprovalResult> {
+    const grants = req.grantOptions ?? [];
+    const values = ["deny", "approve", ...grants.map((m) => `approve_${m}m`)];
+    const names = ["Deny", "Approve once", ...grants.map((m) => `Approve for ${grantLabel(m)}`)];
     let res;
     try {
       res = await this.server.elicitInput(
@@ -27,22 +30,27 @@ export class ElicitationChannel implements ApprovalChannel {
               decision: {
                 type: "string",
                 title: "Decision",
-                enum: ["deny", "approve"],
-                enumNames: ["Deny", "Approve"],
+                enum: values,
+                enumNames: names,
               },
             },
             required: ["decision"],
           },
         },
-        { timeout: timeoutMs },
+        { timeout: timeoutMs, signal },
       );
     } catch (e) {
       const msg = (e as Error).message ?? "";
       // Client advertised elicitation but rejected the method: let the router fall back.
       if (/method not found|not supported|-32601/i.test(msg)) throw new UnsupportedChannelError(msg);
-      return { approved: false, via: this.name, note: /timed? ?out/i.test(msg) ? "approval timed out" : `elicitation failed: ${msg}` };
+      if (/timed? ?out/i.test(msg)) return { approved: false, via: "timeout", note: "approval timed out" };
+      // Other failures (including being aborted because another channel answered) are not decisions.
+      throw new Error(`elicitation failed: ${msg}`);
     }
-    const approved = res.action === "accept" && res.content?.decision === "approve";
-    return { approved, via: this.name, note: approved ? undefined : `user ${res.action === "accept" ? "denied" : res.action}` };
+    const d = res.action === "accept" ? res.content?.decision : undefined;
+    if (d === "approve") return { approved: true, via: this.name };
+    const g = typeof d === "string" ? /^approve_(\d+)m$/.exec(d) : null;
+    if (g && grants.includes(Number(g[1]))) return { approved: true, via: this.name, grantMinutes: Number(g[1]) };
+    return { approved: false, via: this.name, note: `user ${res.action === "accept" ? "denied" : res.action}` };
   }
 }

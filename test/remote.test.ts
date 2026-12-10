@@ -8,6 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { GrantStore } from "../src/approval/grants.js";
 import { hashPin } from "../src/approval/pin.js";
 import { StaticChannel } from "../src/approval/types.js";
 import type { AuditEvent } from "../src/audit/log.js";
@@ -67,7 +68,7 @@ describe("remote mode (Streamable HTTP + OAuth 2.1)", () => {
       policy,
       vault: demoVault(),
       audit: { write: (e) => audit.push(e) },
-      fallbackChannels: [new StaticChannel(false, "web")],
+      channels: { web: new StaticChannel(false, "web") },
       version: "test",
     });
     const l = await remote.listen();
@@ -362,7 +363,7 @@ describe("remote mode (Streamable HTTP + OAuth 2.1)", () => {
 describe("remote config", () => {
   it("refuses to build remote mode without a remote section", () => {
     expect(() =>
-      createRemoteApp({ policy: parsePolicy(examplePolicyText), vault: demoVault(), audit: { write: () => {} }, fallbackChannels: [], version: "t" }),
+      createRemoteApp({ policy: parsePolicy(examplePolicyText), vault: demoVault(), audit: { write: () => {} }, channels: {}, version: "t" }),
     ).toThrow(/remote/);
   });
 
@@ -377,6 +378,18 @@ describe("remote config", () => {
   it("rejects identities that name unknown scopes", () => {
     const t = `${examplePolicyText}\nremote:\n  public_url: https://bw.example.com\n  owner_passphrase_hash: "${PASS_HASH}"\n  identities:\n    - name: x\n      scopes: [nope]\n`;
     expect(() => parsePolicy(t)).toThrow(/unknown scope "nope"/);
+  });
+
+  it("timed grants made for one identity don't cover another", () => {
+    const root = new GrantStore();
+    const a = root.forOwner("a");
+    const b = root.forOwner("b");
+    a.add({ itemIds: [IDS.staging], fields: ["password"], minutes: 15, via: "t", requestId: "r" });
+    expect(a.find([IDS.staging], ["password"])).not.toBeNull();
+    expect(b.find([IDS.staging], ["password"])).toBeNull();
+    expect(root.active()).toHaveLength(1);
+    expect(root.revokeAll()).toBe(1);
+    expect(a.find([IDS.staging], ["password"])).toBeNull();
   });
 
   it("identity filtering keeps scope order, so excluded scopes can't let items fall through", () => {
