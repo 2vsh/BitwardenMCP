@@ -1,6 +1,13 @@
 # systemd unit for remote mode. Copy to /etc/systemd/system/, adjust paths, then:
 #   sudo systemctl daemon-reload && sudo systemctl enable --now bitwarden-mcp
-# Put BW_SESSION in /etc/bitwarden-mcp/env (chmod 600, owned by root) as BW_SESSION=...
+#
+# The master password is stored as an encrypted systemd credential. systemd decrypts it only into
+# this service's private $CREDENTIALS_DIRECTORY, and the server reads it only when it needs to unlock.
+# No BW_SESSION is needed: the server unlocks on demand and auto-locks when idle.
+#
+#   sudo -u bwmcp bw login                   # once (or `bw login --apikey`)
+#   printf '%s' 'your master password' | sudo systemd-creds encrypt --name=bw-master - /etc/credstore.encrypted/bw-master
+#   # policy.yaml:  vault: { unlock: password_file, password_file: credential:bw-master }
 [Unit]
 Description=Bitwarden MCP (remote mode)
 After=network-online.target
@@ -8,9 +15,13 @@ After=network-online.target
 [Service]
 User=bwmcp
 Group=bwmcp
-EnvironmentFile=/etc/bitwarden-mcp/env
+# Optional: other secrets (e.g. the Telegram bot token). Don't put BW_SESSION here.
+EnvironmentFile=-/etc/bitwarden-mcp/env
+LoadCredentialEncrypted=bw-master:/etc/credstore.encrypted/bw-master
 ExecStart=/usr/bin/node /opt/BitwardenMCP/dist/index.js serve-http --policy /etc/bitwarden-mcp/policy.yaml
 Restart=on-failure
+# No core dumps: they could contain the session key.
+LimitCORE=0
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
@@ -19,6 +30,7 @@ PrivateTmp=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
 LockPersonality=true
 UMask=0077
 

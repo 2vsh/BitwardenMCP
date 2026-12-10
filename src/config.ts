@@ -257,9 +257,45 @@ export const PolicySchema = z
          * Anyone who can read this file and the vault can decrypt it: see README "Unlocking without prompts".
          */
         password_file: z.string().optional(),
+        /**
+         * Where the master password comes from when the vault needs unlocking.
+         *  - prompt: you type it into the unlock page (never stored anywhere)
+         *  - password_file: read from vault.password_file at unlock time
+         * Defaults to password_file when one is set, otherwise prompt.
+         */
+        unlock: z.enum(["prompt", "password_file"]).optional(),
+        /**
+         * Whether unlocking with password_file needs your approval first. "auto" makes re-unlock invisible:
+         * scopes still decide what the agent gets, since unlocking releases nothing by itself.
+         */
+        unlock_approval: z.enum(["auto", "manual"]).default("auto"),
+        /** Lock after this many minutes without vault use. 0 = never idle-lock (only on restart or max lifetime). */
+        idle_lock_minutes: z.number().min(0).max(10_080).default(60),
+        /** Hard cap on how long one unlock lasts. 0 = no cap. */
+        max_unlocked_minutes: z.number().min(0).max(43_200).default(0),
+        /** How long the unlock page waits for the master password. */
+        unlock_timeout_seconds: z.number().int().positive().max(3600).default(300),
+        /** Wrong master passwords allowed per unlock request before it is refused. */
+        max_password_attempts: z.number().int().min(1).max(20).default(5),
+        /** After a failed, denied or timed-out unlock, refuse new unlock attempts for this long (stops prompt spam). */
+        retry_cooldown_seconds: z.number().int().min(0).max(3600).default(60),
+        /** Bitwarden CLI data directory (BITWARDENCLI_APPDATA_DIR). Defaults to the CLI's own. */
+        bw_appdata_dir: z.string().optional(),
       })
       .strict()
-      .default({ backend: "bitwarden", file: { path: "~/.bitwarden-mcp/vault" } }),
+      .refine((v) => v.unlock !== "password_file" || !!v.password_file, { message: "vault.password_file is required when vault.unlock is password_file" })
+      .transform((v) => ({ ...v, unlock: v.unlock ?? (v.password_file ? ("password_file" as const) : ("prompt" as const)) }))
+      .default({
+        backend: "bitwarden",
+        file: { path: "~/.bitwarden-mcp/vault" },
+        unlock: "prompt",
+        unlock_approval: "auto",
+        idle_lock_minutes: 60,
+        max_unlocked_minutes: 0,
+        unlock_timeout_seconds: 300,
+        max_password_attempts: 5,
+        retry_cooldown_seconds: 60,
+      }),
     scopes: z.array(Scope).default([]),
     /** Remote mode (Streamable HTTP + OAuth). Required for `bitwarden-mcp serve-http`. */
     remote: Remote.optional(),

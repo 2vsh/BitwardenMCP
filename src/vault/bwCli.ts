@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { secrets } from "../redact.js";
 import { generateTotp } from "./totp.js";
 import {
   UUID_RE,
@@ -7,7 +8,9 @@ import {
   type LoginPatch,
   type NewLogin,
   type TotpCode,
+  type Lockable,
   type VaultBackend,
+  VaultLockedError,
 } from "./types.js";
 
 /** Shape of the subset of Bitwarden CLI item JSON we use. */
@@ -32,12 +35,70 @@ interface BwItem {
 export interface BwCliOptions {
   /** Path to the `bw` binary. */
   binary?: string;
-  /** Unlocked session key (from `bw unlock --raw`). Falls back to BW_SESSION. */
-  session?: string;
+  /**
+   * Unlocked session key, or a function returning the current one (so a session manager can
+   * lock and re-unlock without rebuilding the backend). Never read from process.env here.
+   */
+  session?: string | (() => string | undefined);
+  /** BITWARDENCLI_APPDATA_DIR for the CLI. */
+  appDataDir?: string;
   timeoutMs?: number;
 }
 
 export class BwCliError extends Error {}
+/** The CLI reported the vault as locked or logged out. Safe to show. */
+export class BwLockedError extends VaultLockedError {}
+
+export interface RunBwOptions {
+  binary?: string;
+  appDataDir?: string;
+  /** Extra variables for this one child process (e.g. the session key, or the master password for `bw unlock`). */
+  env?: Record<string, string | undefined>;
+  input?: string;
+  timeoutMs?: number;
+}
+
+/**
+ * Environment for a `bw` child process. Starts from our own environment minus anything
+ * vault-related, so a BW_SESSION or password that was in our environment at startup can't
+ * leak into a command that shouldn't have it.
+ */
+export function bwEnv(opts: RunBwOptions): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.BW_SESSION;
+  delete env.BW_PASSWORD;
+  delete env.BWMCP_MASTER_PASSWORD;
+  if (opts.appDataDir) env.BITWARDENCLI_APPDATA_DIR = opts.appDataDir;
+  for (const [k, v] of Object.entries(opts.env ?? {})) if (v !== undefined) env[k] = v;
+  return env;
+}
+
+/**
+ * Runs `bw` with execFile (no shell). Errors never include stdout/stderr, which can hold secrets;
+ * only a coarse hint derived from stderr is kept.
+ */
+export function runBw(args: string[], opts: RunBwOptions = {}): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      opts.binary ?? "bw",
+      [...args, "--nointeraction"],
+      { env: bwEnv(opts), timeout: opts.timeoutMs ?? 30_000, maxBuffer: 64 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          const what = `bw ${args[0]}${args[1] && !args[1].startsWith("-") && args[0] !== "unlock" ? ` ${args[1]}` : ""}`;
+          const se = String(stderr);
+          if (/not logged in|you are not logged in/i.test(se)) reject(new BwLockedError(`${what} failed: the Bitwarden CLI is not logged in (run \`bw login\` once on this machine)`));
+          else if (/vault is locked|locked/i.test(se)) reject(new BwLockedError(`${what} failed: vault is locked`));
+          else if (/invalid master password|decryption operation failed/i.test(se)) reject(new BwCliError(`${what} failed: invalid master password`));
+          else reject(new BwCliError(`${what} failed: exit code ${(err as NodeJS.ErrnoException).code ?? "unknown"}`));
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+    child.stdin?.end(opts.input ?? "");
+  });
+}
 
 /**
  * Talks to the vault through the official Bitwarden CLI. Arguments are passed
@@ -47,37 +108,21 @@ export class BwCliError extends Error {}
  */
 export class BwCliBackend implements VaultBackend {
   private readonly binary: string;
-  private readonly session: string | undefined;
+  private readonly session: () => string | undefined;
+  private readonly appDataDir: string | undefined;
   private readonly timeoutMs: number;
   private folderCache: { at: number; folders: Map<string, string> } | null = null;
 
   constructor(opts: BwCliOptions = {}) {
     this.binary = opts.binary ?? "bw";
-    this.session = opts.session ?? process.env.BW_SESSION;
+    const s = opts.session;
+    this.session = typeof s === "function" ? s : () => s;
+    this.appDataDir = opts.appDataDir;
     this.timeoutMs = opts.timeoutMs ?? 30_000;
   }
 
-  private run(args: string[], input?: string): Promise<string> {
-    const env = { ...process.env };
-    if (this.session) env.BW_SESSION = this.session;
-    return new Promise((resolve, reject) => {
-      const child = execFile(
-        this.binary,
-        [...args, "--nointeraction"],
-        { env, timeout: this.timeoutMs, maxBuffer: 64 * 1024 * 1024 },
-        (err, stdout, stderr) => {
-          if (err) {
-            const hint = /not logged in|locked/i.test(String(stderr))
-              ? "vault is locked or not logged in (run `bw unlock` and set BW_SESSION)"
-              : `exit code ${(err as NodeJS.ErrnoException).code ?? "unknown"}`;
-            reject(new BwCliError(`bw ${args[0]} ${args[1] ?? ""} failed: ${hint}`));
-            return;
-          }
-          resolve(stdout);
-        },
-      );
-      if (input !== undefined) child.stdin?.end(input);
-    });
+  private run(args: string[]): Promise<string> {
+    return runBw(args, { binary: this.binary, appDataDir: this.appDataDir, timeoutMs: this.timeoutMs, env: { BW_SESSION: this.session() } });
   }
 
   private async runJson<T>(args: string[]): Promise<T> {
@@ -221,5 +266,87 @@ export class BwCliBackend implements VaultBackend {
   async delete(id: string): Promise<void> {
     if (!UUID_RE.test(id)) throw new BwCliError("invalid item id");
     await this.run(["delete", "item", id]);
+  }
+}
+
+/**
+ * Holds the Bitwarden session key for this process.
+ *
+ *  - The key lives only in this object's memory and in the env of `bw` child processes.
+ *    It is never written to disk, logged, or put in our own process.env.
+ *  - The master password reaches `bw unlock` only through that one child's env (never argv,
+ *    which other users can read with `ps`) and is not kept afterwards.
+ */
+export class BwCliLock implements Lockable {
+  private key: string | undefined;
+  readonly setupHint = "the Bitwarden CLI on the server is not logged in; the owner must run `bw login` once (or `bw login --apikey`)";
+
+  constructor(
+    private readonly bw: Pick<RunBwOptions, "binary" | "appDataDir" | "timeoutMs"> = {},
+    private readonly log?: (msg: string) => void,
+  ) {}
+
+  sessionKey(): string | undefined {
+    return this.key;
+  }
+
+  isUnlocked(): boolean {
+    return !!this.key;
+  }
+
+  private run(args: string[], env?: Record<string, string | undefined>) {
+    return runBw(args, { ...this.bw, env });
+  }
+
+  async status(key = this.key): Promise<string> {
+    const out = await this.run(["status"], { BW_SESSION: key });
+    try {
+      return (JSON.parse(out) as { status: string }).status;
+    } catch {
+      throw new BwCliError("bw status returned non-JSON output");
+    }
+  }
+
+  async setupState(): Promise<"ready" | "needs_setup"> {
+    const s = await this.status(undefined).catch(() => "unknown");
+    return s === "unauthenticated" ? "needs_setup" : "ready";
+  }
+
+  /** Use a session key handed to us at startup (BW_SESSION), if the CLI confirms it works. */
+  async adopt(key: string): Promise<boolean> {
+    const s = await this.status(key).catch(() => "");
+    if (s !== "unlocked") return false;
+    this.key = key;
+    secrets.add(key);
+    return true;
+  }
+
+  async unlock(password: string): Promise<boolean> {
+    if (this.key) return true;
+    if (!password) return false;
+    secrets.add(password);
+    try {
+      const out = await this.run(["unlock", "--passwordenv", "BWMCP_MASTER_PASSWORD", "--raw"], { BWMCP_MASTER_PASSWORD: password });
+      const key = out.trim();
+      if (!key) return false;
+      this.key = key;
+      secrets.add(key);
+      // Best effort: pick up changes made in other Bitwarden apps since the last sync.
+      await this.run(["sync"], { BW_SESSION: key }).catch(() => this.log?.("warning: bw sync failed after unlock"));
+      return true;
+    } catch (e) {
+      if (e instanceof BwCliError && /invalid master password/i.test(e.message)) return false;
+      throw e;
+    } finally {
+      secrets.delete(password);
+    }
+  }
+
+  async lock(): Promise<void> {
+    const key = this.key;
+    this.key = undefined;
+    if (!key) return;
+    secrets.delete(key);
+    await this.run(["lock"], { BW_SESSION: key }).catch(() => undefined);
   }
 }

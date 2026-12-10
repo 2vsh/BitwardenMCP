@@ -255,3 +255,32 @@ describe("vault CLI", () => {
     expect((await v.getTotp(etsy.id))?.code).toMatch(/^\d{6}$/);
   });
 });
+
+describe("file vault under VaultSession (on-demand unlock + idle lock)", () => {
+  it("unlocks from the password file on first use and locks again when idle", async () => {
+    const { VaultSession } = await import("../src/vault/session.js");
+    const { LockingVault } = await import("../src/vault/locking.js");
+    const { makeUnlocker } = await import("../src/unlock.js");
+    const { WebChannel } = await import("../src/approval/web.js");
+    const { chmodSync } = await import("node:fs");
+    const dir = join(tmp(), "vault");
+    (await new FileVaultStore(dir).create(PW, FAST)).wipe();
+    const fv = new FileVaultBackend(dir);
+    const pwFile = join(tmp(), "pw");
+    writeFileSync(pwFile, PW + "\n");
+    chmodSync(pwFile, 0o600);
+    const session = new VaultSession(fv, { idleLockMs: 200, maxUnlockedMs: 0, retryCooldownMs: 0 });
+    const web = new WebChannel({ host: "127.0.0.1", port: 0, openBrowser: false });
+    session.setUnlocker(makeUnlocker({ mode: "password_file", passwordFile: pwFile, approval: "auto", router: new ApprovalRouter([], 1000), web, timeoutMs: 1000, maxAttempts: 3, openBrowser: false }));
+    const vault = new LockingVault(fv, session);
+    expect(fv.isUnlocked()).toBe(false);
+    const created = await vault.create({ name: "eBay", username: "seller", password: "ebay-pw", uris: ["https://ebay.com"] });
+    expect(fv.isUnlocked()).toBe(true);
+    await new Promise((r) => setTimeout(r, 600));
+    expect(fv.isUnlocked()).toBe(false);
+    expect((await vault.getItem(created.id))?.password).toBe("ebay-pw");
+    expect(fv.isUnlocked()).toBe(true);
+    await session.close();
+    await web.stop();
+  });
+});

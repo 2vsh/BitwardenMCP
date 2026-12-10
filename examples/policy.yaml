@@ -57,13 +57,28 @@ search:
   max_results: 10
   expose_usernames: false
 
-# Where logins come from. "bitwarden" (default) uses the bw CLI and BW_SESSION.
-# "file" uses an encrypted file vault holding only the logins you imported: see README "Encrypted file vault".
-# vault:
-#   backend: file
-#   file: { path: ~/.bitwarden-mcp/vault }
-#   # Optional: unlock automatically at startup. Convenient, but whoever can read this file can open the vault.
-#   # password_file: credential:bwmcp-vault   # systemd LoadCredentialEncrypted, or a chmod 600 path
+vault:
+  # Where logins come from. "bitwarden" (default) uses the bw CLI (run `bw login` once).
+  # "file" uses an encrypted file vault holding only the logins you imported: see README "Encrypted file vault".
+  backend: bitwarden
+  # file: { path: ~/.bitwarden-mcp/vault }
+
+  # How the vault gets unlocked when a request needs it. You don't need BW_SESSION.
+  #   prompt         you type the master password into the unlock page (your MCP client opens it
+  #                  for you if it supports URL prompts). Nothing is stored.
+  #   password_file  read from vault.password_file at unlock time, for headless servers.
+  #                  "credential:NAME" reads $CREDENTIALS_DIRECTORY/NAME (systemd encrypted credentials).
+  # Defaults to password_file when one is set, otherwise prompt.
+  unlock: prompt
+  # password_file: credential:bw-master
+  # With password_file: auto = re-unlock silently (scopes still gate every item);
+  #                     manual = ask you (in-chat, on the page or by push) before each unlock.
+  unlock_approval: auto
+  idle_lock_minutes: 60       # lock after this long without use; 0 = only lock on restart
+  max_unlocked_minutes: 0     # hard cap per unlock; 0 = none
+  unlock_timeout_seconds: 300
+  max_password_attempts: 5
+  retry_cooldown_seconds: 60  # after a refused/failed unlock, don't prompt again for this long
 
 # First matching scope wins: put specific scopes before general ones.
 scopes:

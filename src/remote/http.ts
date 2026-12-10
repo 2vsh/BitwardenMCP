@@ -15,6 +15,7 @@ import { Broker } from "../broker.js";
 import { expandHome, type IdentityConfig, type Policy } from "../config.js";
 import { PolicyEngine } from "../policy/engine.js";
 import { registerTools } from "../server.js";
+import type { VaultSession } from "../vault/session.js";
 import type { VaultBackend } from "../vault/types.js";
 import { identitiesOf, policyForIdentity } from "./identity.js";
 import { OAUTH_SCOPE, OwnerOAuthProvider } from "./oauth.js";
@@ -22,6 +23,8 @@ import { OAUTH_SCOPE, OwnerOAuthProvider } from "./oauth.js";
 export interface RemoteServerOptions {
   policy: Policy;
   vault: VaultBackend;
+  /** Lock state, for the vault_status / lock_vault tools. */
+  session?: VaultSession;
   audit: AuditSink;
   /** Non-elicitation channels by name (web, ntfy, telegram). Elicitation is created per session. */
   channels: Partial<Record<string, ApprovalChannel>>;
@@ -207,7 +210,7 @@ export function createRemoteApp(opts: RemoteServerOptions) {
     });
     const router = new ApprovalRouter(channels, opts.policy.approval.timeout_seconds * 1000, opts.alsoNotify ?? []);
     const actor = { identity: identityName, client_id: auth.clientId, client_name: auth.extra?.clientName as string | undefined };
-    registerTools(server, new Broker(entry.policy, opts.vault, router, withActor(opts.audit, actor), entry.engine, entry.grants));
+    registerTools(server, new Broker(entry.policy, opts.vault, router, withActor(opts.audit, actor), entry.engine, entry.grants), opts.session);
 
     const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),

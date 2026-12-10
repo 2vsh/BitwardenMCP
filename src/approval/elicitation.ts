@@ -53,4 +53,30 @@ export class ElicitationChannel implements ApprovalChannel {
     if (g && grants.includes(Number(g[1]))) return { approved: true, via: this.name, grantMinutes: Number(g[1]) };
     return { approved: false, via: this.name, note: `user ${res.action === "accept" ? "denied" : res.action}` };
   }
+
+  /** Whether the client can open a URL for the user (URL-mode elicitation, MCP 2025-11-25). */
+  supportsUrl(): boolean {
+    return !!this.server.getClientCapabilities()?.elicitation?.url;
+  }
+
+  /**
+   * Asks the client to send the user to `url` (e.g. the local unlock page). URL mode is meant for
+   * sensitive input: the password is typed into our page, never into the client or the model.
+   * "failed" means the client couldn't show it, so the caller should fall back to another way.
+   */
+  async openUrl(message: string, url: string, elicitationId: string, timeoutMs: number): Promise<"accepted" | "declined" | "failed"> {
+    try {
+      const res = await this.server.elicitInput({ mode: "url", message, url, elicitationId }, { timeout: timeoutMs });
+      return res.action === "accept" ? "accepted" : "declined";
+    } catch {
+      return "failed";
+    }
+  }
+
+  /** Tells the client an earlier URL elicitation finished, so it can close its prompt. Best effort. */
+  async complete(elicitationId: string): Promise<void> {
+    await this.server
+      .createElicitationCompletionNotifier(elicitationId)()
+      .catch(() => undefined);
+  }
 }
