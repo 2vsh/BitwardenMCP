@@ -54,6 +54,53 @@ const Scope = z
   })
   .strict();
 
+/** Redirect URIs accepted from OAuth clients by default: Claude's hosted apps, and Claude Code's loopback redirect (any port). */
+export const DEFAULT_REDIRECT_URIS = [
+  "https://claude.ai/api/mcp/auth_callback",
+  "http://localhost/callback",
+  "http://127.0.0.1/callback",
+];
+
+const Identity = z
+  .object({
+    /** Shown on the consent page and recorded in the audit log. */
+    name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, "letters, digits, - and _ only"),
+    description: z.string().optional(),
+    /** Policy scope names this identity may use. Omit for all scopes. Other scopes behave as if set to deny. */
+    scopes: z.array(z.string().min(1)).min(1).optional(),
+    /** Treat every read as manual for this identity, even in auto scopes. */
+    force_manual: z.boolean().default(false),
+    /** When false, create/edit/delete are always denied for this identity. */
+    allow_writes: z.boolean().default(true),
+  })
+  .strict();
+
+const Remote = z
+  .object({
+    /** Public HTTPS origin clients connect to, e.g. https://bw.example.com. The MCP endpoint is <public_url>/mcp. */
+    public_url: z.string().url(),
+    /** Interface to listen on. Keep 127.0.0.1 and put a TLS reverse proxy (Caddy, nginx) in front. */
+    host: z.string().default("127.0.0.1"),
+    port: z.number().int().min(0).max(65535).default(8787),
+    /** Express "trust proxy" setting, used for client IPs (rate limits, allowlist). "loopback" trusts a proxy on the same host only. */
+    trust_proxy: z.union([z.boolean(), z.number().int().min(0), z.string().min(1)]).default("loopback"),
+    /** scrypt hash from `bitwarden-mcp hash-passphrase`. Required to approve a new connection on the consent page. */
+    owner_passphrase_hash: z.string().startsWith("scrypt$", "generate it with `bitwarden-mcp hash-passphrase`"),
+    /** Registered clients and refresh-token hashes. Written with mode 600. */
+    state_path: z.string().default("~/.bitwarden-mcp/oauth-state.json"),
+    access_token_ttl_seconds: z.number().int().min(60).max(86400).default(3600),
+    refresh_token_ttl_days: z.number().int().min(1).max(365).default(30),
+    /** OAuth redirect URIs clients may register. Loopback entries match any port. */
+    allowed_redirect_uris: z.array(z.string().url()).min(1).default(DEFAULT_REDIRECT_URIS),
+    /** Optional IP/CIDR allowlist for the MCP endpoint (e.g. Anthropic's 160.79.104.0/21 plus your own IPs). */
+    allowed_client_ips: z.array(z.string().min(1)).optional(),
+    max_sessions: z.number().int().positive().max(1000).default(20),
+    session_idle_minutes: z.number().int().positive().max(24 * 60).default(30),
+    /** Who a connection acts as. Chosen on the consent page. Omit for a single "owner" identity with every scope. */
+    identities: z.array(Identity).min(1).optional(),
+  })
+  .strict();
+
 export const PolicySchema = z
   .object({
     version: z.literal(1),
@@ -99,12 +146,16 @@ export const PolicySchema = z
       .strict()
       .default({ max_results: 10, expose_usernames: false }),
     scopes: z.array(Scope).default([]),
+    /** Remote mode (Streamable HTTP + OAuth). Required for `bitwarden-mcp serve-http`. */
+    remote: Remote.optional(),
   })
   .strict();
 
 export type Policy = z.infer<typeof PolicySchema>;
 export type ScopeConfig = Policy["scopes"][number];
 export type RateLimitConfig = z.infer<typeof RateLimit>;
+export type RemoteConfig = z.infer<typeof Remote>;
+export type IdentityConfig = z.infer<typeof Identity>;
 
 export function expandHome(p: string): string {
   return p.startsWith("~/") ? resolve(homedir(), p.slice(2)) : resolve(p);
@@ -121,6 +172,7 @@ export function parsePolicy(text: string): Policy {
     if (names.has(s.name)) throw new Error(`Invalid policy file: duplicate scope name "${s.name}"`);
     names.add(s.name);
   }
+  if (parsed.data.remote) validateRemote(parsed.data.remote, names);
   return parsed.data;
 }
 
@@ -133,4 +185,26 @@ export function loadPolicy(path: string): { policy: Policy; warnings: string[] }
     if (mode & 0o022) warnings.push(`policy file ${full} is writable by group/others; restrict it with chmod 600`);
   }
   return { policy: parsePolicy(readFileSync(full, "utf8")), warnings };
+}
+
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+function validateRemote(r: RemoteConfig, scopeNames: Set<string>) {
+  const fail = (m: string) => {
+    throw new Error(`Invalid policy file: remote.${m}`);
+  };
+  const u = new URL(r.public_url);
+  if (u.protocol !== "https:" && !LOOPBACK.has(u.hostname)) fail("public_url must use https (http is only allowed for localhost testing)");
+  if (u.pathname !== "/" || u.search || u.hash || u.username || u.password) fail("public_url must be a bare origin like https://bw.example.com");
+  for (const uri of r.allowed_redirect_uris) {
+    const ru = new URL(uri);
+    if (ru.hash) fail(`allowed_redirect_uris: ${uri} must not have a fragment`);
+    if (ru.protocol !== "https:" && !(ru.protocol === "http:" && LOOPBACK.has(ru.hostname))) fail(`allowed_redirect_uris: ${uri} must be https or a loopback http URI`);
+  }
+  const ids = new Set<string>();
+  for (const id of r.identities ?? []) {
+    if (ids.has(id.name)) fail(`identities: duplicate identity "${id.name}"`);
+    ids.add(id.name);
+    for (const s of id.scopes ?? []) if (!scopeNames.has(s)) fail(`identities.${id.name}: unknown scope "${s}"`);
+  }
 }

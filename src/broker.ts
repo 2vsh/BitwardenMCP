@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { AuditLog } from "./audit/log.js";
+import type { AuditSink } from "./audit/log.js";
 import type { ApprovalRequest, ApprovalRouter } from "./approval/types.js";
 import type { Policy } from "./config.js";
 import { PolicyEngine, type Decision, type WriteOp } from "./policy/engine.js";
@@ -28,7 +28,7 @@ export class Broker {
     readonly policy: Policy,
     private readonly vault: VaultBackend,
     private readonly approvals: ApprovalRouter,
-    private readonly audit: AuditLog,
+    private readonly audit: AuditSink,
     engine?: PolicyEngine,
   ) {
     this.engine = engine ?? new PolicyEngine(policy);

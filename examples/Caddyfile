@@ -1,0 +1,23 @@
+# Caddy terminates TLS (automatic Let's Encrypt) and forwards to bitwarden-mcp on loopback.
+# Point an A record for bw.example.com at the VPS, open 443 (and 80 for the ACME challenge), then `caddy run`.
+bw.example.com {
+	encode gzip
+	# Only the MCP endpoint, OAuth endpoints and metadata are proxied. Everything else is 404.
+	@mcp path /mcp /authorize /token /register /revoke /oauth/consent /.well-known/*
+	handle @mcp {
+		reverse_proxy 127.0.0.1:8787 {
+			# Streamable HTTP uses long-lived SSE responses for approvals
+			flush_interval -1
+			transport http {
+				read_timeout 10m
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+	header {
+		Strict-Transport-Security "max-age=63072000"
+		-Server
+	}
+}

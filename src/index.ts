@@ -10,6 +10,8 @@ import { WebChannel } from "./approval/web.js";
 import { Broker } from "./broker.js";
 import { expandHome, loadPolicy } from "./config.js";
 import { registerTools } from "./server.js";
+import { createRemoteApp } from "./remote/http.js";
+import { revokeAllGrants } from "./remote/oauth.js";
 import { BwCliBackend } from "./vault/bwCli.js";
 import { demoVault } from "./demo.js";
 import type { VaultBackend } from "./vault/types.js";
@@ -31,6 +33,21 @@ async function main() {
     const pin = readFileSync(0, "utf8").trim();
     if (pin.length < 6) throw new Error("use a PIN/passphrase of at least 6 characters (pipe it on stdin)");
     process.stdout.write(hashPin(pin) + "\n");
+    return;
+  }
+
+  if (cmd === "hash-passphrase") {
+    const pass = readFileSync(0, "utf8").replace(/\r?\n$/, "");
+    if (pass.length < 12) throw new Error("use an owner passphrase of at least 12 characters (pipe it on stdin)");
+    process.stdout.write(hashPin(pass) + "\n");
+    return;
+  }
+
+  if (cmd === "revoke-grants") {
+    const remote = loadPolicy(policyPath).policy.remote;
+    if (!remote) throw new Error("the policy has no remote section");
+    const n = revokeAllGrants(expandHome(remote.state_path), process.argv.includes("--clients"));
+    process.stdout.write(`revoked ${n} grant(s)${process.argv.includes("--clients") ? " and removed all registered clients" : ""}\n`);
     return;
   }
 
@@ -60,6 +77,37 @@ async function main() {
     if (status !== "unlocked") log(`warning: Bitwarden CLI status is "${status}". Unlock it and pass BW_SESSION, or requests will fail.`);
   } else {
     log("running in --demo mode with a fake vault");
+  }
+
+  if (cmd === "serve-http") {
+    if (!policy.remote) {
+      throw new Error("refusing to start remote mode: add a `remote:` section (public_url, owner_passphrase_hash) to the policy. See README → Remote mode.");
+    }
+    const web = new WebChannel({
+      host: policy.approval.web.host,
+      port: policy.approval.web.port,
+      openBrowser: false, // headless server: never try to open a browser
+      pinHash: policy.approval.web.pin_hash,
+      log,
+    });
+    const remote = createRemoteApp({
+      policy,
+      vault,
+      audit: new AuditLog(expandHome(policy.audit.path)),
+      fallbackChannels: [web],
+      version: VERSION,
+      log,
+    });
+    const { port, close } = await remote.listen();
+    log(`remote mode ready: listening on ${policy.remote.host}:${port}, MCP endpoint ${remote.resource.href}`);
+    const shutdown = async () => {
+      await close();
+      await web.stop();
+      process.exit(0);
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    return;
   }
 
   const mcp = new McpServer({ name: "bitwarden-mcp", version: VERSION }, { capabilities: { tools: {} } });

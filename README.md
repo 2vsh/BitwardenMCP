@@ -86,17 +86,56 @@ claude mcp add bitwarden -e BW_SESSION="$BW_SESSION" -- node /path/to/BitwardenM
 
 Try it without a vault: `node dist/index.js --demo --policy examples/policy.yaml`.
 
+## Remote mode (claude.ai web, mobile and remote agents)
+
+`bitwarden-mcp serve-http` serves MCP over **Streamable HTTP** at `/mcp`, protected by a built-in **OAuth 2.1** authorization server. Use it when the agent can't start a local process, for example Claude on the web or phone, which connects from Anthropic's cloud.
+
+How access is granted:
+
+1. Claude registers itself (dynamic client registration). Registering grants nothing.
+2. Your browser opens the server's **consent page**. It shows the app's name and, in large type, the host the access will be sent to (`claude.ai` for the hosted apps). You pick which **identity** the connection acts as and enter your **owner passphrase**.
+3. Claude gets an access token bound to this server's `/mcp` URL, plus a refresh token. Every tool call still goes through the policy and approvals as usual, now limited to that identity's scopes.
+
+**Identities** (`remote.identities`) map each OAuth connection to a slice of your policy: a list of scope names, `force_manual` (every read needs approval) and `allow_writes`. Scopes an identity can't use act as `deny` for it, in place, so an item can't fall through to a later scope. Rate limits are kept per identity. The audit log records the identity and OAuth client on every entry.
+
+**Approvals** in remote mode use the in-chat prompt (MCP elicitation) first. If the client can't show it, the next channel in `approval.channels` is used. Today that's the local `web` page, which on a VPS is only reachable over an SSH tunnel (`ssh -L 7391:127.0.0.1:7391 vps`), so requests that need approval are denied when nobody can answer. Phone push and a remotely reachable approval page are planned.
+
+Hardening built in:
+
+- Won't start without a `remote:` section, a public HTTPS origin and an owner passphrase hash. Binds `127.0.0.1` by default. Put a TLS proxy in front ([`examples/Caddyfile`](examples/Caddyfile)).
+- PKCE S256 required. Auth codes are single-use, live 60 seconds, and a wrong PKCE verifier burns the code.
+- Tokens are opaque random strings, stored only as SHA-256 hashes, and checked against this server's resource URL (RFC 8707 audience). Tokens requested for another resource are refused.
+- Refresh tokens rotate on every use. Presenting an old one again revokes the whole connection.
+- Redirect URIs must be on `allowed_redirect_uris` (default: `https://claude.ai/api/mcp/auth_callback` and Claude Code's loopback callback).
+- Consent page: strict CSP, no framing, same-origin posts only, Deny is the default button. 5 wrong passphrases in 15 minutes lock approvals for 15 minutes.
+- MCP sessions are tied to the connection that opened them. Another valid token can't use the session id. Idle sessions close after 30 minutes.
+- Host header is checked against `public_url` (DNS rebinding). Optional `allowed_client_ips` (e.g. Anthropic's `160.79.104.0/21` plus your own IPs).
+- OAuth state (`~/.bitwarden-mcp/oauth-state.json`) is written with mode 600 and never holds a token in plaintext.
+
+Setup on a VPS:
+
+```bash
+printf '%s' 'a long owner passphrase' | node dist/index.js hash-passphrase   # paste into remote.owner_passphrase_hash
+# add the remote: section to policy.yaml (see examples/policy.yaml), then
+node dist/index.js serve-http                                               # or use examples/bitwarden-mcp.service
+```
+
+Then in Claude: **Settings → Connectors → Add custom connector**, URL `https://<your host>/mcp`. Claude Code: `claude mcp add --transport http bitwarden https://<your host>/mcp`.
+
+Cut off every connection: `node dist/index.js revoke-grants` (add `--clients` to also forget registered clients). A running server picks this up on the next request.
+
 ## Security notes and limits
 
 - Keep `policy.yaml` somewhere your agent **can't write**. The server reads it once at startup and never reloads it, but an agent that can edit it can still widen its scopes before the next start. The server warns you if the file is group- or world-writable.
 - Approved secrets enter the model's context. Scopes, field limits and the bulk rule exist to keep that exposure as small as possible.
 - An agent that controls your whole desktop could click the web approval page itself. Set a `pin_hash` to stop that, and prefer the in-chat prompt.
+- In remote mode the server holds an unlocked vault on a machine on the internet. Use a dedicated Unix user, the systemd hardening in `examples/bitwarden-mcp.service`, SSH keys only, and a firewall that exposes only 443 (and 80 for certificates).
 - `BW_SESSION` unlocks the whole vault for this process. The policy is what limits what reaches the agent, so anyone who can read this process's environment has the vault.
 
 ## Roadmap
 
 - Phone push approvals (ntfy / Telegram) as a third channel
-- Remote mode: Streamable HTTP transport with MCP OAuth 2.1 auth (PKCE, protected resource metadata, audience-checked tokens), policy identities per OAuth client, loopback bind by default
+- Approval page reachable remotely (passkey-protected), so remote mode can fall back from in-chat prompts
 - "Approve for N minutes" grants, so repeated 2FA lookups don't prompt every time
 - Bitwarden SDK backend in place of the CLI
 
