@@ -24,9 +24,12 @@ agent ──MCP──▶ tools ──▶ broker ──▶ policy engine ──�
   - Items you flagged with Bitwarden's **master password re-prompt** always need approval.
 - **Approval channels**, tried in order (`approval.channels`):
   1. `elicitation`: an Approve/Deny prompt shown by your MCP client (e.g. Claude Code). The client draws it, so the model can't answer it.
-  2. `web`: a local page at `http://127.0.0.1:7391`, used when the client doesn't support prompts. The server opens it automatically. It's protected by a random per-run token, an HttpOnly SameSite cookie, a CSRF header, a Host-header check against DNS rebinding, a strict CSP, and an optional **approval PIN**. The PIN means a local process that finds the URL still can't approve anything.
+  2. `web`: a local page at `http://127.0.0.1:7391`, used when the client doesn't support prompts. The server opens it automatically. It's protected by a random per-run token, an HttpOnly SameSite cookie, a CSRF header, a Host-header check against DNS rebinding, a strict CSP, and an optional **approval PIN**. The PIN means a local process that finds the URL still can't approve anything. In **public mode** the same page is served over HTTPS behind a reverse proxy and you sign in, and approve, with a **passkey** (see [Approving from your phone](#approving-from-your-phone-public-mode-with-passkeys)).
+
+  3. `ntfy` / `telegram`: **phone push**. List them under `approval.push` to have every approval also sent to your phone at the same time as the channel above; the first answer wins and the other prompt is withdrawn. Both work without any inbound connection to your machine. See [Phone approvals](#phone-approvals).
 
   Timeouts, cancellations and errors are always treated as **deny**.
+- **"Approve for N minutes".** For read requests, the prompt also offers timed approvals (`approval.grants.durations_minutes`, default 15 min). A grant covers later reads of the same items and fields, or fewer, until it expires, so a login flow that needs several 2FA codes prompts you once. Grants never cover writes, items with master password re-prompt, or requests that hit a rate limit, and they live in memory only, so restarting the server revokes them. A scope can opt out with `allow_grants: false`.
 - **Audit log.** Each request, decision, approval and release is appended to `~/.bitwarden-mcp/audit.jsonl`. Each line contains the hash of the line before it, so `bitwarden-mcp verify-audit` can detect edits or deletions. Secrets are never logged.
 - **Vault access.** The server runs the official `bw` CLI with `execFile`, so no shell is involved. Item ids are checked to be UUIDs before they reach `bw get`, and raw CLI output is kept out of error messages. `bw serve` is never used.
 
@@ -86,6 +89,70 @@ claude mcp add bitwarden -e BW_SESSION="$BW_SESSION" -- node /path/to/BitwardenM
 
 Try it without a vault: `node dist/index.js --demo --policy examples/policy.yaml`.
 
+### Approving from your phone (public mode with passkeys)
+
+When the server runs on a VPS, or your MCP client can't show approval prompts (e.g. claude.ai on mobile), put the approval page behind HTTPS and sign in with a **passkey** instead of the per-run token link.
+
+1. Point a DNS name at the server, e.g. `approve.example.com`, and run a TLS reverse proxy in front of the page. With Caddy (see `examples/Caddyfile`):
+
+   ```
+   approve.example.com {
+       reverse_proxy 127.0.0.1:7391
+   }
+   ```
+
+2. Set the public URL in `policy.yaml`. Its hostname becomes the passkey's relying party ID, so pick one you'll keep: changing it means enrolling again.
+
+   ```yaml
+   approval:
+     channels: [elicitation, web]
+     web:
+       port: 7391
+       public_url: https://approve.example.com
+       passkeys:
+         store: ~/.bitwarden-mcp/passkeys.json
+         per_approval: true          # Face ID / fingerprint for every approval, not just sign-in
+         session_idle_minutes: 15
+         session_max_hours: 12
+   ```
+
+3. Start the server. With no passkey registered yet, it prints a **one-time enrollment link** to its log (stderr) only. Open it on your phone and tap *Create passkey*. The link stops working once a passkey is registered.
+4. From then on, open `https://approve.example.com`, sign in with the passkey, and approve or deny. With `per_approval: true` (the default), each approval asks for the passkey again, and that assertion is bound to that one request, so a stolen session cookie can't approve anything.
+
+To add a passkey on another device, either use *Add another passkey* within 5 minutes of signing in, or restart with `--enroll-passkey` for a fresh one-time link. To remove one, delete its entry from `passkeys.json` and restart.
+
+What public mode enforces: the `Host` and `Origin` headers must match `public_url` (so the page only works through your proxy), the token link is disabled, passkeys require user verification, challenges are single-use and expire in 2 minutes, sign-in locks for 15 minutes after 10 failures, cookies are `__Host-`, `Secure`, `HttpOnly`, `SameSite=Strict`, sessions live in memory (a restart signs you out), and responses send HSTS. Keep the page bound to `127.0.0.1` (the default) when the proxy is on the same host; `0.0.0.0` is only accepted together with `public_url`, for proxies in another container.
+
+## Phone approvals
+
+### Telegram (recommended)
+
+1. Message [@BotFather](https://t.me/BotFather), send `/newbot`, and copy the token.
+2. Open a chat with your new bot and press **Start**. Get your numeric user id from [@userinfobot](https://t.me/userinfobot).
+3. In `policy.yaml`:
+   ```yaml
+   approval:
+     channels: [elicitation, web]
+     push: [telegram]
+     telegram: { chat_id: 123456789 }
+   ```
+4. Start the server with `BWMCP_TELEGRAM_TOKEN=<token>` in its environment.
+
+Requests arrive as messages with **Approve once / Approve 15 min / Deny** buttons. A press only counts if Telegram says it came from an allowed user (`allowed_user_ids`, default your `chat_id`) in that chat. Send `/grants` to list active timed approvals and `/revoke` to cancel them all. The server long-polls Telegram, so don't point a webhook at the same bot.
+
+### ntfy
+
+1. Install the ntfy app and subscribe to a topic with a long random name, e.g. `bwmcp-req-$(openssl rand -hex 12)`.
+2. Pick a second random topic for the responses. You don't need to subscribe to it.
+3. In `policy.yaml`:
+   ```yaml
+   approval:
+     push: [ntfy]
+     ntfy: { topic: bwmcp-req-..., response_topic: bwmcp-res-... }
+   ```
+
+Notifications carry **Approve / Approve 15 min / Deny** buttons. A press posts back to the response topic, which the server polls, with a one-time random value that only appears in that notification. On the public ntfy.sh server anyone who knows the request topic name can read it, so keep it secret, or self-host ntfy with access control and set `token_env`. Set `include_details: false` to keep item names and the agent's reason off the push server.
+
 ## Encrypted file vault (alternative to Bitwarden)
 
 Instead of connecting your whole Bitwarden account, you can give the server a small encrypted vault that holds **only the logins you choose**. You pick them from a Bitwarden export, and each login becomes its own encrypted file.
@@ -139,14 +206,14 @@ The idle/max-lifetime lock timers and the unlock page are shared with the Bitwar
 
 - Keep `policy.yaml` somewhere your agent **can't write**. The server reads it once at startup and never reloads it, but an agent that can edit it can still widen its scopes before the next start. The server warns you if the file is group- or world-writable.
 - Approved secrets enter the model's context. Scopes, field limits and the bulk rule exist to keep that exposure as small as possible.
-- An agent that controls your whole desktop could click the web approval page itself. Set a `pin_hash` to stop that, and prefer the in-chat prompt.
+- An agent that controls your whole desktop could click the web approval page itself. Set a `pin_hash` to stop that, prefer the in-chat prompt, or use public mode with `per_approval` passkeys, which need your biometric or device PIN for each approval.
+- In public mode, `passkeys.json` holds only public keys, but anyone who can write it can add their own passkey. Keep it with `policy.yaml`, outside anything the agent can write.
+- Phone push sends what you're approving (item names, the agent's reason) to Telegram or your ntfy server. Secrets are never sent.
 - `BW_SESSION` unlocks the whole vault for this process. The policy is what limits what reaches the agent, so anyone who can read this process's environment has the vault.
 
 ## Roadmap
 
-- Phone push approvals (ntfy / Telegram) as a third channel
 - Remote mode: Streamable HTTP transport with MCP OAuth 2.1 auth (PKCE, protected resource metadata, audience-checked tokens), policy identities per OAuth client, loopback bind by default
-- "Approve for N minutes" grants, so repeated 2FA lookups don't prompt every time
 - Bitwarden SDK backend in place of the CLI
 
 ## Development

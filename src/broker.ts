@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AuditLog } from "./audit/log.js";
+import { GrantStore } from "./approval/grants.js";
 import type { ApprovalRequest, ApprovalRouter } from "./approval/types.js";
 import type { Policy } from "./config.js";
 import { PolicyEngine, type Decision, type WriteOp } from "./policy/engine.js";
@@ -23,6 +24,8 @@ const domainsOf = (i: ItemSummary) => [...new Set(i.uris.map(hostnameOf).filter(
  */
 export class Broker {
   readonly engine: PolicyEngine;
+  /** Time-limited approvals; in memory only. */
+  readonly grants: GrantStore;
 
   constructor(
     readonly policy: Policy,
@@ -30,8 +33,10 @@ export class Broker {
     private readonly approvals: ApprovalRouter,
     private readonly audit: AuditLog,
     engine?: PolicyEngine,
+    grants?: GrantStore,
   ) {
     this.engine = engine ?? new PolicyEngine(policy);
+    this.grants = grants ?? new GrantStore();
   }
 
   /** What the agent is allowed to do, without revealing any vault contents. */
@@ -56,6 +61,9 @@ export class Broker {
       notes: [
         "Request only the items and fields you need for the current task. Asking for more triggers manual approval.",
         "create, edit and delete always need the user's manual approval.",
+        ...(this.policy.approval.grants.durations_minutes.length
+          ? ["When the user approves a read for a period of time, repeating the same request for the same items and fields within that period does not prompt them again."]
+          : []),
       ],
     };
   }
@@ -126,6 +134,24 @@ export class Broker {
     }
     if (decision.outcome === "allow") return "policy";
 
+    const grantsOn = !!decision.grantable && !!extra.fields?.length && this.policy.approval.grants.durations_minutes.length > 0;
+    if (grantsOn) {
+      const g = this.grants.find(
+        items.map((i) => i.id),
+        extra.fields!,
+      );
+      if (g) {
+        this.audit.write({
+          request_id: requestId,
+          tool,
+          event: "approved",
+          approver: "grant",
+          detail: `covered by grant #${g.id} (approved via ${g.via} in request ${g.requestId}, expires ${new Date(g.expiresAt).toISOString()})`,
+        });
+        return `grant:${g.via}`;
+      }
+    }
+
     const req: ApprovalRequest = {
       id: requestId,
       action,
@@ -136,15 +162,27 @@ export class Broker {
       fields: extra.fields,
       changes: extra.changes,
       createdAt: Date.now(),
+      ...(grantsOn ? { grantOptions: [...this.policy.approval.grants.durations_minutes] } : {}),
     };
     const result = await this.approvals.request(req);
+    const grantMinutes = result.approved && grantsOn && result.grantMinutes !== undefined && req.grantOptions!.includes(result.grantMinutes) ? result.grantMinutes : undefined;
     this.audit.write({
       request_id: requestId,
       tool,
       event: result.approved ? "approved" : "denied",
       approver: result.via,
-      detail: result.note,
+      detail: grantMinutes !== undefined ? `approved for ${grantMinutes} minutes for the same items and fields` : result.note,
     });
+    if (grantMinutes !== undefined) {
+      this.grants.add({
+        itemIds: items.map((i) => i.id),
+        fields: extra.fields!,
+        minutes: grantMinutes,
+        via: result.via,
+        requestId,
+        labels: items.map((i) => i.name),
+      });
+    }
     if (!result.approved) throw new DeniedError(`the user did not approve this request (${result.note ?? result.via})`, requestId);
     return result.via;
   }

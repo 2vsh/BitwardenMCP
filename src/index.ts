@@ -4,8 +4,12 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { AuditLog, verifyAuditLog } from "./audit/log.js";
 import { ElicitationChannel } from "./approval/elicitation.js";
+import { PasskeyAuth, PasskeyStore } from "./approval/passkeys.js";
 import { hashPin } from "./approval/pin.js";
 import { ApprovalRouter, type ApprovalChannel } from "./approval/types.js";
+import { GrantStore } from "./approval/grants.js";
+import { NtfyChannel } from "./approval/ntfy.js";
+import { TelegramChannel } from "./approval/telegram.js";
 import { WebChannel } from "./approval/web.js";
 import { Broker } from "./broker.js";
 import { expandHome, loadPolicy } from "./config.js";
@@ -16,6 +20,7 @@ import { FileVaultBackend } from "./vault/file/backend.js";
 import type { VaultBackend } from "./vault/types.js";
 import { TerminalPrompter } from "./cli/prompt.js";
 import { runVaultCli } from "./cli/vault.js";
+import type { Policy } from "./config.js";
 
 const VERSION = "0.1.0";
 const log = (msg: string) => process.stderr.write(`[bitwarden-mcp] ${msg}\n`);
@@ -62,10 +67,16 @@ async function main() {
   const demo = process.argv.includes("--demo");
   const vault: VaultBackend = await createVault(policy, { demo, log });
 
+  const grants = new GrantStore();
+  const push = buildPushChannels(policy, grants);
+
   if (cmd === "check") {
     if (vault instanceof BwCliBackend) log(`bw status: ${await vault.status()}`);
     if (vault instanceof FileVaultBackend) log(`file vault: ${vault.dir} (${(await vault.setupState()) === "ready" ? (vault.isUnlocked() ? "unlocked" : "locked") : "not created yet"})`);
-    log(`policy OK: ${policy.scopes.length} scope(s); approval channels: ${policy.approval.channels.join(" → ")}`);
+    log(
+      `policy OK: ${policy.scopes.length} scope(s); approval channels: ${policy.approval.channels.join(" → ")}` +
+        (policy.approval.push.length ? `; phone push: ${policy.approval.push.join(", ")}` : ""),
+    );
     return;
   }
 
@@ -77,29 +88,80 @@ async function main() {
   }
 
   const mcp = new McpServer({ name: "bitwarden-mcp", version: VERSION }, { capabilities: { tools: {} } });
+  const webCfg = policy.approval.web;
   const web = new WebChannel({
-    host: policy.approval.web.host,
-    port: policy.approval.web.port,
-    openBrowser: policy.approval.web.open_browser,
-    pinHash: policy.approval.web.pin_hash,
+    host: webCfg.host,
+    port: webCfg.port,
+    openBrowser: webCfg.open_browser,
+    pinHash: webCfg.pin_hash,
     log,
+    publicUrl: webCfg.public_url,
+    passkeys: webCfg.public_url
+      ? {
+          auth: new PasskeyAuth({ origin: webCfg.public_url, store: new PasskeyStore(expandHome(webCfg.passkeys.store)) }),
+          perApproval: webCfg.passkeys.per_approval,
+          sessionIdleMs: webCfg.passkeys.session_idle_minutes * 60_000,
+          sessionMaxMs: webCfg.passkeys.session_max_hours * 3_600_000,
+          enroll: process.argv.includes("--enroll-passkey"),
+        }
+      : undefined,
   });
-  const channels: ApprovalChannel[] = policy.approval.channels.map((c) => (c === "elicitation" ? new ElicitationChannel(mcp.server) : web));
-  const router = new ApprovalRouter(channels, policy.approval.timeout_seconds * 1000);
+  // In public mode the page is your way in from your phone, so it's always up (and prints the enrollment link if needed).
+  if (webCfg.public_url) await web.start();
+  const channels: ApprovalChannel[] = policy.approval.channels.map((c) =>
+    c === "elicitation" ? new ElicitationChannel(mcp.server) : c === "web" ? web : push[c]!,
+  );
+  const alsoNotify = policy.approval.push.map((c) => push[c]!);
+  const router = new ApprovalRouter(channels, policy.approval.timeout_seconds * 1000, alsoNotify);
   const audit = new AuditLog(expandHome(policy.audit.path));
-  const broker = new Broker(policy, vault, router, audit);
+  const broker = new Broker(policy, vault, router, audit, undefined, grants);
+  push.telegram?.start();
   registerTools(mcp, broker);
 
   await mcp.connect(new StdioServerTransport());
   log(`ready (policy: ${expandHome(policyPath)}, audit: ${expandHome(policy.audit.path)})`);
 
   const shutdown = async () => {
-    await web.stop();
+    await Promise.race([Promise.all([web.stop(), push.telegram?.stop()]), new Promise((r) => setTimeout(r, 2000))]);
     if (vault instanceof FileVaultBackend) await vault.lock();
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+}
+
+function secretFromEnv(name: string, what: string): string {
+  const v = process.env[name];
+  if (!v) throw new Error(`${what}: environment variable ${name} is not set`);
+  return v;
+}
+
+function buildPushChannels(policy: Policy, grants: GrantStore): { ntfy?: NtfyChannel; telegram?: TelegramChannel } {
+  const used = new Set<string>([...policy.approval.channels, ...policy.approval.push]);
+  const out: { ntfy?: NtfyChannel; telegram?: TelegramChannel } = {};
+  const n = policy.approval.ntfy;
+  if (used.has("ntfy") && n) {
+    out.ntfy = new NtfyChannel({
+      server: n.server,
+      topic: n.topic,
+      responseTopic: n.response_topic,
+      token: n.token_env ? secretFromEnv(n.token_env, "approval.ntfy.token_env") : undefined,
+      includeDetails: n.include_details,
+      log,
+    });
+  }
+  const t = policy.approval.telegram;
+  if (used.has("telegram") && t) {
+    out.telegram = new TelegramChannel({
+      token: secretFromEnv(t.bot_token_env, "approval.telegram.bot_token_env"),
+      chatId: t.chat_id,
+      allowedUserIds: t.allowed_user_ids,
+      includeDetails: t.include_details,
+      grants,
+      log,
+    });
+  }
+  return out;
 }
 
 main().catch((e) => {
