@@ -86,6 +86,55 @@ claude mcp add bitwarden -e BW_SESSION="$BW_SESSION" -- node /path/to/BitwardenM
 
 Try it without a vault: `node dist/index.js --demo --policy examples/policy.yaml`.
 
+## Encrypted file vault (alternative to Bitwarden)
+
+Instead of connecting your whole Bitwarden account, you can give the server a small encrypted vault that holds **only the logins you choose**. You pick them from a Bitwarden export, and each login becomes its own encrypted file.
+
+```bash
+# On your own computer (not the server):
+bitwarden-mcp vault init --dir ./agent-vault             # asks for a vault password (12+ chars)
+# Bitwarden → Tools → Export vault → File format: .json (not "encrypted")
+bitwarden-mcp vault import bitwarden_export.json --dir ./agent-vault --dry-run --domain ebay.com --domain github.com
+bitwarden-mcp vault import bitwarden_export.json --dir ./agent-vault --domain ebay.com --domain github.com
+shred -u bitwarden_export.json                           # or delete it securely another way
+scp -r ./agent-vault you@your-vps:~/.bitwarden-mcp/vault # only ciphertext leaves your computer
+```
+
+Other commands: `vault list`, `vault add --name eBay --uri https://ebay.com --username me [--totp]`, `vault remove <id|name> [--purge]`, `vault passwd`. Run `bitwarden-mcp vault --help` for all options. Selectors (`--domain`, `--name GLOB`, `--folder`, `--all`) are combined with OR, and re-importing the same Bitwarden item updates it instead of adding a duplicate, so item ids in your policy stay valid.
+
+Then point the policy at it:
+
+```yaml
+vault:
+  backend: file
+  file: { path: ~/.bitwarden-mcp/vault }
+```
+
+Scopes, approvals, the bulk rule and the audit log work exactly as with Bitwarden. Folder names from the export are kept, so `match: { folders: [...] }` still works.
+
+**How it's protected**
+
+- Key: Argon2id (64 MiB, 3 passes, 4 lanes by default) from your vault password. The parameters are stored in `vault.json`, and the server refuses a header whose parameters were weakened.
+- Each login file holds two AES-256-GCM boxes: metadata (name, sites, username, folder), decrypted for search, and secrets (password, notes, TOTP seed), decrypted only for an approved request. Every box is bound to its vault, item id and purpose, so files can't be swapped or edited without detection.
+- File names are random UUIDs, so a copy of the directory reveals how many logins you stored and when they changed, and nothing else.
+- TOTP seeds never leave the server: agents only ever get the current code.
+- Deleting from the agent side moves the encrypted file to `trash/`, so it can be restored.
+- The key exists only in the server's memory while the vault is unlocked, and it's zeroed on lock and shutdown.
+
+**Unlocking without prompts (the tradeoff)**
+
+The encryption protects you only while the server doesn't have the key. You choose where on this scale you want to be:
+
+| Setting | Day-to-day | If someone breaks into the server |
+|---|---|---|
+| No `password_file`, auto-lock on | You unlock it yourself after each restart and after idle time | While it's locked, they get only ciphertext. While it's unlocked, a root-level attacker could read the key out of memory. |
+| No `password_file`, no idle lock | You unlock once after each restart (reboots are rare) | Same as above, except it's unlocked most of the time |
+| `password_file` | Never prompts. Agents just log in, like your eBay example | They can read the password file too, so treat the vault as readable. You still get scopes, approvals and the audit log, and the vault still holds only the logins you chose. |
+
+With `password_file`, use `credential:NAME` and systemd `LoadCredentialEncrypted=` where you can, so the password is stored encrypted and is never in a file your service user can read at rest. Keep the password file `chmod 600`, and use a vault password that you don't use anywhere else.
+
+The idle/max-lifetime lock timers and the unlock page are shared with the Bitwarden backend (see the vault unlock settings). Until those land, the file vault unlocks at startup from `vault.password_file`, or stays locked.
+
 ## Security notes and limits
 
 - Keep `policy.yaml` somewhere your agent **can't write**. The server reads it once at startup and never reloads it, but an agent that can edit it can still widen its scopes before the next start. The server warns you if the file is group- or world-writable.

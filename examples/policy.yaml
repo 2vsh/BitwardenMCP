@@ -28,6 +28,14 @@ search:
   max_results: 10
   expose_usernames: false
 
+# Where logins come from. "bitwarden" (default) uses the bw CLI and BW_SESSION.
+# "file" uses an encrypted file vault holding only the logins you imported: see README "Encrypted file vault".
+# vault:
+#   backend: file
+#   file: { path: ~/.bitwarden-mcp/vault }
+#   # Optional: unlock automatically at startup. Convenient, but whoever can read this file can open the vault.
+#   # password_file: credential:bwmcp-vault   # systemd LoadCredentialEncrypted, or a chmod 600 path
+
 # First matching scope wins: put specific scopes before general ones.
 scopes:
   - name: finance-blocked
