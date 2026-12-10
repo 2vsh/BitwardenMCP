@@ -14,6 +14,16 @@ approval:
     # Recommended: require a PIN on the web page, so a local process that finds the URL can't approve.
     # Generate with:  printf '%s' 'your passphrase' | npx bitwarden-mcp hash-pin
     # pin_hash: "scrypt$32768$8$1$..."
+    #
+    # Public mode, for a VPS or approving from your phone: serve this page over HTTPS behind a reverse
+    # proxy (see examples/Caddyfile) and sign in with a passkey. The first start prints a one-time
+    # enrollment link to the server log. Keep the hostname stable: it's the passkey's RP ID.
+    # public_url: https://approve.example.com
+    # passkeys:
+    #   store: ~/.bitwarden-mcp/passkeys.json
+    #   per_approval: true        # passkey again for every approval, bound to that request
+    #   session_idle_minutes: 15
+    #   session_max_hours: 12
 
   # Phone push: also send each approval to your phone, at the same time as the channel above.
   # Whichever answers first wins. You can also list ntfy/telegram in `channels` (e.g. on a server

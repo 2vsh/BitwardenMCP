@@ -4,6 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { AuditLog, verifyAuditLog } from "./audit/log.js";
 import { ElicitationChannel } from "./approval/elicitation.js";
+import { PasskeyAuth, PasskeyStore } from "./approval/passkeys.js";
 import { hashPin } from "./approval/pin.js";
 import { ApprovalRouter, type ApprovalChannel } from "./approval/types.js";
 import { GrantStore } from "./approval/grants.js";
@@ -93,13 +94,7 @@ async function main() {
     if (!policy.remote) {
       throw new Error("refusing to start remote mode: add a `remote:` section (public_url, owner_passphrase_hash) to the policy. See README → Remote mode.");
     }
-    const web = new WebChannel({
-      host: policy.approval.web.host,
-      port: policy.approval.web.port,
-      openBrowser: false, // headless server: never try to open a browser
-      pinHash: policy.approval.web.pin_hash,
-      log,
-    });
+    const web = await buildWebChannel(policy, false); // headless server: never try to open a browser
     const remote = createRemoteApp({
       policy,
       vault,
@@ -123,13 +118,7 @@ async function main() {
   }
 
   const mcp = new McpServer({ name: "bitwarden-mcp", version: VERSION }, { capabilities: { tools: {} } });
-  const web = new WebChannel({
-    host: policy.approval.web.host,
-    port: policy.approval.web.port,
-    openBrowser: policy.approval.web.open_browser,
-    pinHash: policy.approval.web.pin_hash,
-    log,
-  });
+  const web = await buildWebChannel(policy, policy.approval.web.open_browser);
   const channels: ApprovalChannel[] = policy.approval.channels.map((c) =>
     c === "elicitation" ? new ElicitationChannel(mcp.server) : c === "web" ? web : push[c]!,
   );
@@ -149,6 +138,30 @@ async function main() {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+}
+
+async function buildWebChannel(policy: Policy, openBrowser: boolean): Promise<WebChannel> {
+  const webCfg = policy.approval.web;
+  const web = new WebChannel({
+    host: webCfg.host,
+    port: webCfg.port,
+    openBrowser,
+    pinHash: webCfg.pin_hash,
+    log,
+    publicUrl: webCfg.public_url,
+    passkeys: webCfg.public_url
+      ? {
+          auth: new PasskeyAuth({ origin: webCfg.public_url, store: new PasskeyStore(expandHome(webCfg.passkeys.store)) }),
+          perApproval: webCfg.passkeys.per_approval,
+          sessionIdleMs: webCfg.passkeys.session_idle_minutes * 60_000,
+          sessionMaxMs: webCfg.passkeys.session_max_hours * 3_600_000,
+          enroll: process.argv.includes("--enroll-passkey"),
+        }
+      : undefined,
+  });
+  // In public mode the page is your way in from your phone, so it's always up (and prints the enrollment link if needed).
+  if (webCfg.public_url) await web.start();
+  return web;
 }
 
 function secretFromEnv(name: string, what: string): string {
