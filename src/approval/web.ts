@@ -198,14 +198,21 @@ export class WebChannel implements ApprovalChannel {
     this.starting = null;
   }
 
-  async request(req: ApprovalRequest, timeoutMs: number): Promise<ApprovalResult> {
+  async request(req: ApprovalRequest, timeoutMs: number, signal?: AbortSignal): Promise<ApprovalResult> {
     await this.start();
+    if (signal?.aborted) throw new Error("answered on another channel");
     this.opts.log?.(`approval needed (${req.action}); open ${this.url}`);
     if (this.opts.openBrowser && !this.isPublic) openUrl(this.url);
-    return new Promise<ApprovalResult>((resolve) => {
+    return new Promise<ApprovalResult>((resolve, reject) => {
       const timer = setTimeout(() => finish({ approved: false, via: "timeout", note: "no decision before the approval timeout" }), timeoutMs);
+      const onAbort = () => {
+        clearTimeout(timer);
+        if (this.pending.delete(req.id)) reject(new Error("answered on another channel"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       const finish = (r: ApprovalResult) => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         if (this.pending.delete(req.id)) resolve(r);
       };
       this.pending.set(req.id, { req, resolve: finish, pinFailures: 0 });
@@ -367,6 +374,11 @@ export class WebChannel implements ApprovalChannel {
         return;
       }
       if (parsed.approve === true) {
+        const g = parsed.grantMinutes;
+        if (g !== undefined && !(typeof g === "number" && (p.req.grantOptions ?? []).includes(g))) {
+          res.writeHead(400, security).end("that timed approval isn't offered for this request");
+          return;
+        }
         if (this.isPublic && this.opts.passkeys!.perApproval) {
           try {
             await this.opts.passkeys!.auth.verifyAuthentication(parsed.assertion as never, `session:${sid}`, "approve", p.req.id);
@@ -385,7 +397,7 @@ export class WebChannel implements ApprovalChannel {
           }
           return;
         }
-        p.resolve({ approved: true, via: this.name });
+        p.resolve(g === undefined ? { approved: true, via: this.name } : { approved: true, via: this.name, grantMinutes: g });
       } else {
         p.resolve({ approved: false, via: this.name, note: "user denied" });
       }
@@ -609,10 +621,12 @@ function renderAuth() {
     account.append(out);
   }
 }
-async function decide(req, approve, pinInput, errEl) {
+function grantLabel(m) { return m % 60 === 0 ? (m / 60) + " h" : m + " min"; }
+async function decide(req, approve, pinInput, errEl, grantMinutes) {
   errEl.textContent = "";
   try {
     const body = { id: req.id, approve };
+    if (approve && grantMinutes) body.grantMinutes = grantMinutes;
     if (approve && state.needsPin) body.pin = pinInput.value;
     if (approve && state.perApproval) body.assertion = await getAssertion("/api/approve/options", { id: req.id });
     const r = await post("/api/decide", body);
@@ -646,11 +660,14 @@ async function refresh() {
     c.append(el("p", "Needs approval because: " + req.policyReasons.join("; "), "why"));
     const pin = el("input"); pin.type = "password"; pin.placeholder = "Approval PIN"; pin.autocomplete = "off";
     const err = el("p", "", "err");
-    const a = el("button", state.perApproval ? "Approve with passkey" : "Approve", "approve"); a.onclick = () => decide(req, true, pin, err);
+    const grants = req.grantOptions || [];
+    const a = el("button", (grants.length ? "Approve once" : "Approve") + (state.perApproval ? " with passkey" : ""), "approve"); a.onclick = () => decide(req, true, pin, err);
+    const timed = grants.map(m => { const b = el("button", "Approve " + grantLabel(m), "approve"); b.title = "Also approve the same items and fields (or fewer) for " + grantLabel(m); b.onclick = () => decide(req, true, pin, err, m); return b; });
     const d = el("button", "Deny", "deny"); d.onclick = () => decide(req, false, pin, err);
     const row = el("div");
     if (state.needsPin) row.append(pin);
-    row.append(a, d);
+    row.append(a, ...timed, d);
+    if (grants.length) c.append(el("p", "A timed approval also covers later reads of the same items and fields until it expires. Restarting the server revokes it.", "muted"));
     c.append(row, err, el("p", "Request " + req.id + " · " + new Date(req.createdAt).toLocaleTimeString(), "muted"));
     list.append(c);
   }

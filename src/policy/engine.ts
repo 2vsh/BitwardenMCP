@@ -12,6 +12,11 @@ export interface Decision {
   reasons: string[];
   /** Scope that governs each item, by item id. */
   scopes: Record<string, string>;
+  /**
+   * True when a human may answer this with a time-limited grant, and when an existing grant may cover it.
+   * Only reads can be grantable, and never when re-prompt items or rate limits caused the escalation.
+   */
+  grantable?: boolean;
 }
 
 const rank: Record<Outcome, number> = { allow: 0, manual: 1, deny: 2 };
@@ -38,10 +43,11 @@ export class PolicyEngine {
     return !!s && s.approval !== "deny";
   }
 
-  private checkRate(key: string, cfg: RateLimitConfig | undefined, n: number, label: string, acc: { outcome: Outcome; reasons: string[] }) {
+  private checkRate(key: string, cfg: RateLimitConfig | undefined, n: number, label: string, acc: { outcome: Outcome; reasons: string[]; grantable: boolean }) {
     if (!cfg) return;
     const used = this.limiter.count(key, cfg.window_seconds);
     if (used + n > cfg.max_requests) {
+      acc.grantable = false;
       acc.outcome = stricter(acc.outcome, cfg.on_exceed);
       acc.reasons.push(`${label} rate limit reached (${used}/${cfg.max_requests} in ${cfg.window_seconds}s)`);
     }
@@ -49,7 +55,7 @@ export class PolicyEngine {
 
   /** Decide on a request to read secret fields from one or more items. */
   evaluateRead(items: ItemSummary[], fields: SecretField[]): Decision {
-    const acc = { outcome: "allow" as Outcome, reasons: [] as string[] };
+    const acc = { outcome: "allow" as Outcome, reasons: [] as string[], grantable: true };
     const scopes: Record<string, string> = {};
     const limits = this.policy.limits;
 
@@ -82,11 +88,13 @@ export class PolicyEngine {
           scopes,
         };
       }
+      if (scope.allow_grants === false) acc.grantable = false;
       if (scope.approval === "manual") {
         acc.outcome = stricter(acc.outcome, "manual");
         acc.reasons.push(`scope "${scope.name}" requires manual approval`);
       }
       if (item.reprompt) {
+        acc.grantable = false;
         acc.outcome = stricter(acc.outcome, limits.reprompt_items);
         acc.reasons.push(`"${item.name}" is marked master-password re-prompt in Bitwarden`);
       }
@@ -107,7 +115,7 @@ export class PolicyEngine {
     this.checkRate("global", limits.rate_limit, items.length, "global", acc);
 
     if (acc.outcome === "allow") acc.reasons.push("auto-approved by policy");
-    return { outcome: acc.outcome, reasons: acc.reasons, scopes };
+    return { outcome: acc.outcome, reasons: acc.reasons, scopes, grantable: acc.outcome === "manual" && acc.grantable };
   }
 
   /** Writes are never auto-approved: the best possible outcome is "manual". */

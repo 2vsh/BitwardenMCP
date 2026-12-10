@@ -323,3 +323,27 @@ describe("web approval config", () => {
     expect(() => new WebChannel({ host: "0.0.0.0", port: 0, openBrowser: false })).toThrow(/public mode/);
   });
 });
+
+describe("timed approvals on the web page", () => {
+  it("returns the chosen grant only if the request offers it", async () => {
+    const { browser, key } = await setup();
+    await enroll(browser, key, ch!.enrollUrl!);
+    const p = ch!.request({ ...req("g1"), grantOptions: [15, 60] }, 10_000);
+    await new Promise((r) => setTimeout(r, 20));
+    const opts1 = await browser.call("POST", "/api/approve/options", { id: "g1" });
+    expect((await browser.call("POST", "/api/decide", { id: "g1", approve: true, grantMinutes: 999, assertion: key.assert(opts1.body) })).status).toBe(400);
+    const opts2 = await browser.call("POST", "/api/approve/options", { id: "g1" });
+    expect((await browser.call("POST", "/api/decide", { id: "g1", approve: true, grantMinutes: 60, assertion: key.assert(opts2.body) })).status).toBe(200);
+    expect(await p).toEqual({ approved: true, via: "web", grantMinutes: 60 });
+  });
+
+  it("refuses grants on requests that don't offer them", async () => {
+    const { browser, key } = await setup({ perApproval: false });
+    await enroll(browser, key, ch!.enrollUrl!);
+    const p = ch!.request(req("g2"), 10_000);
+    await new Promise((r) => setTimeout(r, 20));
+    expect((await browser.call("POST", "/api/decide", { id: "g2", approve: true, grantMinutes: 15 })).status).toBe(400);
+    expect((await browser.call("POST", "/api/decide", { id: "g2", approve: true })).status).toBe(200);
+    expect(await p).toEqual({ approved: true, via: "web" });
+  });
+});
