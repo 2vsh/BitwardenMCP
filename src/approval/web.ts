@@ -106,14 +106,21 @@ export class WebChannel implements ApprovalChannel {
     this.starting = null;
   }
 
-  async request(req: ApprovalRequest, timeoutMs: number): Promise<ApprovalResult> {
+  async request(req: ApprovalRequest, timeoutMs: number, signal?: AbortSignal): Promise<ApprovalResult> {
     await this.start();
+    if (signal?.aborted) throw new Error("answered on another channel");
     this.opts.log?.(`approval needed (${req.action}); open ${this.url}`);
     if (this.opts.openBrowser) openUrl(this.url);
-    return new Promise<ApprovalResult>((resolve) => {
+    return new Promise<ApprovalResult>((resolve, reject) => {
       const timer = setTimeout(() => finish({ approved: false, via: "timeout", note: "no decision before the approval timeout" }), timeoutMs);
+      const onAbort = () => {
+        clearTimeout(timer);
+        if (this.pending.delete(req.id)) reject(new Error("answered on another channel"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       const finish = (r: ApprovalResult) => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         if (this.pending.delete(req.id)) resolve(r);
       };
       this.pending.set(req.id, { req, resolve: finish, pinFailures: 0 });
