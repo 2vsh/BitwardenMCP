@@ -1,0 +1,26 @@
+# systemd unit for remote mode. Copy to /etc/systemd/system/, adjust paths, then:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now bitwarden-mcp
+# Put BW_SESSION in /etc/bitwarden-mcp/env (chmod 600, owned by root) as BW_SESSION=...
+[Unit]
+Description=Bitwarden MCP (remote mode)
+After=network-online.target
+
+[Service]
+User=bwmcp
+Group=bwmcp
+EnvironmentFile=/etc/bitwarden-mcp/env
+ExecStart=/usr/bin/node /opt/BitwardenMCP/dist/index.js serve-http --policy /etc/bitwarden-mcp/policy.yaml
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/bwmcp/.bitwarden-mcp /home/bwmcp/.config/Bitwarden\x20CLI
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
