@@ -1,0 +1,10 @@
+# Caddy in front of the approval page in public mode (approval.web.public_url: https://approve.example.com).
+# Caddy gets and renews the TLS certificate automatically; open ports 80 and 443 only.
+approve.example.com {
+	# The page checks that Host matches public_url, so keep Caddy's default of passing Host through.
+	reverse_proxy 127.0.0.1:7391
+
+	header {
+		-Server
+	}
+}

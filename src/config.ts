@@ -64,17 +64,58 @@ export const PolicySchema = z
         timeout_seconds: z.number().int().positive().max(3600).default(120),
         web: z
           .object({
-            host: z.literal("127.0.0.1").default("127.0.0.1"),
+            /** Non-loopback binds (e.g. 0.0.0.0 inside Docker) are only allowed together with public_url. */
+            host: z.enum(["127.0.0.1", "::1", "0.0.0.0", "::"]).default("127.0.0.1"),
             port: z.number().int().min(0).max(65535).default(7391),
             open_browser: z.boolean().default(true),
             /** scrypt hash from `bitwarden-mcp hash-pin`. When set, approving on the web page requires the PIN. */
             pin_hash: z.string().optional(),
+            /**
+             * Public mode: the HTTPS URL a reverse proxy (e.g. Caddy) serves this page at. Turns on passkey
+             * sign-in and disables the token link. The hostname becomes the passkey's RP ID, so keep it stable.
+             */
+            public_url: z
+              .string()
+              .url()
+              .refine((u) => {
+                const p = new URL(u);
+                return (p.protocol === "https:" || p.hostname === "localhost") && (p.pathname === "/" || p.pathname === "") && !p.search && !p.hash;
+              }, "public_url must be an https origin with no path, e.g. https://approve.example.com")
+              .optional(),
+            passkeys: z
+              .object({
+                /** Registered passkeys (public keys only). Keep it outside anything the agent can write. */
+                store: z.string().default("~/.bitwarden-mcp/passkeys.json"),
+                /** Ask for the passkey again on every approval, bound to that request. Recommended. */
+                per_approval: z.boolean().default(true),
+                session_idle_minutes: z.number().int().positive().max(1440).default(15),
+                session_max_hours: z.number().int().positive().max(168).default(12),
+              })
+              .strict()
+              .default({ store: "~/.bitwarden-mcp/passkeys.json", per_approval: true, session_idle_minutes: 15, session_max_hours: 12 }),
           })
           .strict()
-          .default({ host: "127.0.0.1", port: 7391, open_browser: true }),
+          .refine((w) => w.public_url !== undefined || w.host === "127.0.0.1" || w.host === "::1", {
+            message: "binding the approval page to a non-loopback address requires public_url (passkey mode)",
+          })
+          .default({
+            host: "127.0.0.1",
+            port: 7391,
+            open_browser: true,
+            passkeys: { store: "~/.bitwarden-mcp/passkeys.json", per_approval: true, session_idle_minutes: 15, session_max_hours: 12 },
+          }),
       })
       .strict()
-      .default({ channels: ["elicitation", "web"], timeout_seconds: 120, web: { host: "127.0.0.1", port: 7391, open_browser: true } }),
+      .default({
+        channels: ["elicitation", "web"],
+        timeout_seconds: 120,
+        web: {
+          host: "127.0.0.1",
+          port: 7391,
+          open_browser: true,
+          passkeys: { store: "~/.bitwarden-mcp/passkeys.json", per_approval: true, session_idle_minutes: 15, session_max_hours: 12 },
+        },
+      }),
     audit: z
       .object({ path: z.string().default("~/.bitwarden-mcp/audit.jsonl") })
       .strict()
