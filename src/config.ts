@@ -243,6 +243,23 @@ export const PolicySchema = z
       })
       .strict()
       .default({ max_results: 10, expose_usernames: false }),
+    vault: z
+      .object({
+        /** bitwarden = the official `bw` CLI; file = encrypted file vault (see `bitwarden-mcp vault --help`). */
+        backend: z.enum(["bitwarden", "file"]).default("bitwarden"),
+        file: z
+          .object({ path: z.string().default("~/.bitwarden-mcp/vault") })
+          .strict()
+          .default({ path: "~/.bitwarden-mcp/vault" }),
+        /**
+         * Optional file holding the unlock password, so the server can unlock without you.
+         * "credential:NAME" reads $CREDENTIALS_DIRECTORY/NAME (systemd LoadCredential/LoadCredentialEncrypted).
+         * Anyone who can read this file and the vault can decrypt it: see README "Unlocking without prompts".
+         */
+        password_file: z.string().optional(),
+      })
+      .strict()
+      .default({ backend: "bitwarden", file: { path: "~/.bitwarden-mcp/vault" } }),
     scopes: z.array(Scope).default([]),
     /** Remote mode (Streamable HTTP + OAuth). Required for `bitwarden-mcp serve-http`. */
     remote: Remote.optional(),
@@ -307,4 +324,25 @@ function validateRemote(r: RemoteConfig, scopeNames: Set<string>) {
     ids.add(id.name);
     for (const s of id.scopes ?? []) if (!scopeNames.has(s)) fail(`identities.${id.name}: unknown scope "${s}"`);
   }
+}
+
+/** Resolves vault.password_file, including the systemd "credential:NAME" form. */
+export function resolvePasswordFile(p: string): string {
+  if (p.startsWith("credential:")) {
+    const dir = process.env.CREDENTIALS_DIRECTORY;
+    if (!dir) throw new Error(`${p}: CREDENTIALS_DIRECTORY is not set (use LoadCredential= in the systemd unit)`);
+    const name = p.slice("credential:".length);
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error(`${p}: invalid credential name`);
+    return resolve(dir, name);
+  }
+  return expandHome(p);
+}
+
+/** Reads a password file (first line), warning if it is readable by group/others. */
+export function readPasswordFile(p: string, warn?: (msg: string) => void): string {
+  const full = resolvePasswordFile(p);
+  if (process.platform !== "win32" && statSync(full).mode & 0o077) warn?.(`password file ${full} is accessible by group/others; chmod 600 it`);
+  const pw = readFileSync(full, "utf8").split(/\r?\n/)[0];
+  if (!pw) throw new Error(`password file ${full} is empty`);
+  return pw;
 }

@@ -75,3 +75,24 @@ export function hostnameOf(uri: string): string | null {
     return null;
   }
 }
+
+/**
+ * A backend whose secrets are only reachable after an unlock (e.g. the encrypted file vault).
+ * The backend owns no timers: idle/max-lifetime locking is done by whoever holds it.
+ */
+export interface Lockable {
+  /** true = unlocked, false = wrong password. Throws on anything else (missing vault, I/O error). */
+  unlock(password: string): Promise<boolean>;
+  /** Wipes keys from memory. */
+  lock(): Promise<void>;
+  isUnlocked(): boolean;
+  /** "needs_setup" when there is nothing to unlock yet (e.g. vault directory not initialized). */
+  setupState?(): Promise<"ready" | "needs_setup">;
+}
+
+/** Thrown by a Lockable backend when it is asked for data while locked. Safe to show the agent. */
+export class VaultLockedError extends Error {
+  constructor(message = "the vault is locked; ask the user to unlock it") {
+    super(message);
+  }
+}

@@ -1,7 +1,7 @@
 import type { Policy, ScopeConfig } from "../config.js";
 import { hostnameOf, type ItemSummary } from "../vault/types.js";
 
-function globToRegExp(glob: string): RegExp {
+export function globToRegExp(glob: string): RegExp {
   const escaped = glob.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
   return new RegExp(`^${escaped}$`, "i");
 }

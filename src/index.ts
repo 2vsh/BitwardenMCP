@@ -17,8 +17,11 @@ import { registerTools } from "./server.js";
 import { createRemoteApp } from "./remote/http.js";
 import { revokeAllGrants } from "./remote/oauth.js";
 import { BwCliBackend } from "./vault/bwCli.js";
-import { demoVault } from "./demo.js";
+import { createVault } from "./vault/factory.js";
+import { FileVaultBackend } from "./vault/file/backend.js";
 import type { VaultBackend } from "./vault/types.js";
+import { TerminalPrompter } from "./cli/prompt.js";
+import { runVaultCli } from "./cli/vault.js";
 import type { Policy } from "./config.js";
 
 const VERSION = "0.1.0";
@@ -56,6 +59,16 @@ async function main() {
     return;
   }
 
+  if (cmd === "vault") {
+    process.exitCode = await runVaultCli(process.argv.slice(3), {
+      prompt: new TerminalPrompter(),
+      out: (t) => process.stdout.write(t),
+      err: (t) => process.stderr.write(t),
+      policyPath,
+    });
+    return;
+  }
+
   if (cmd === "verify-audit") {
     const explicit = process.argv[3] && !process.argv[3].startsWith("--") ? process.argv[3] : undefined;
     const path = expandHome(explicit ?? loadPolicy(policyPath).policy.audit.path);
@@ -69,13 +82,14 @@ async function main() {
   warnings.forEach((w) => log(`warning: ${w}`));
 
   const demo = process.argv.includes("--demo");
-  const vault: VaultBackend = demo ? demoVault() : new BwCliBackend({ binary: process.env.BW_BINARY });
+  const vault: VaultBackend = await createVault(policy, { demo, log });
 
   const grants = new GrantStore();
   const push = buildPushChannels(policy, grants);
 
   if (cmd === "check") {
     if (vault instanceof BwCliBackend) log(`bw status: ${await vault.status()}`);
+    if (vault instanceof FileVaultBackend) log(`file vault: ${vault.dir} (${(await vault.setupState()) === "ready" ? (vault.isUnlocked() ? "unlocked" : "locked") : "not created yet"})`);
     log(
       `policy OK: ${policy.scopes.length} scope(s); approval channels: ${policy.approval.channels.join(" → ")}` +
         (policy.approval.push.length ? `; phone push: ${policy.approval.push.join(", ")}` : ""),
@@ -86,7 +100,7 @@ async function main() {
   if (vault instanceof BwCliBackend) {
     const status = await vault.status().catch((e: Error) => `error (${e.message})`);
     if (status !== "unlocked") log(`warning: Bitwarden CLI status is "${status}". Unlock it and pass BW_SESSION, or requests will fail.`);
-  } else {
+  } else if (demo) {
     log("running in --demo mode with a fake vault");
   }
 
@@ -134,6 +148,7 @@ async function main() {
 
   const shutdown = async () => {
     await Promise.race([Promise.all([web.stop(), push.telegram?.stop()]), new Promise((r) => setTimeout(r, 2000))]);
+    if (vault instanceof FileVaultBackend) await vault.lock();
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
