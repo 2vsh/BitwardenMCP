@@ -1,0 +1,282 @@
+import { randomUUID } from "node:crypto";
+import type { AuditLog } from "./audit/log.js";
+import type { ApprovalRequest, ApprovalRouter } from "./approval/types.js";
+import type { Policy } from "./config.js";
+import { PolicyEngine, type Decision, type WriteOp } from "./policy/engine.js";
+import { hostnameOf, UUID_RE, type ItemSummary, type LoginPatch, type NewLogin, type SecretField, type VaultBackend } from "./vault/types.js";
+
+/** Thrown when a request is refused. The message is safe to show the agent. */
+export class DeniedError extends Error {
+  constructor(
+    message: string,
+    readonly requestId: string,
+  ) {
+    super(message);
+  }
+}
+
+const domainsOf = (i: ItemSummary) => [...new Set(i.uris.map(hostnameOf).filter((h): h is string => !!h))];
+
+/**
+ * The broker is the only component that touches both the vault and the agent.
+ * Every operation follows the same path: resolve items → policy decision → (human approval) → vault → audit.
+ */
+export class Broker {
+  readonly engine: PolicyEngine;
+
+  constructor(
+    readonly policy: Policy,
+    private readonly vault: VaultBackend,
+    private readonly approvals: ApprovalRouter,
+    private readonly audit: AuditLog,
+    engine?: PolicyEngine,
+  ) {
+    this.engine = engine ?? new PolicyEngine(policy);
+  }
+
+  /** What the agent is allowed to do, without revealing any vault contents. */
+  describeScopes() {
+    return {
+      scopes: this.policy.scopes
+        .filter((s) => s.approval !== "deny")
+        .map((s) => ({
+          name: s.name,
+          description: s.description,
+          domains: s.match.domains,
+          folders: s.match.folders,
+          fields: s.fields,
+          approval: s.approval,
+          max_items_per_request: s.max_items_per_request ?? this.policy.limits.max_items_per_request,
+          writes: s.writes,
+        })),
+      limits: {
+        auto_approve_max_items_per_request: this.policy.limits.max_items_per_request,
+        hard_max_items_per_request: this.policy.limits.hard_max_items_per_request,
+      },
+      notes: [
+        "Request only the items and fields you need for the current task. Asking for more triggers manual approval.",
+        "create, edit and delete always need the user's manual approval.",
+      ],
+    };
+  }
+
+  async search(args: { query?: string; domain?: string }) {
+    const requestId = randomUUID();
+    if (!args.query && !args.domain) throw new DeniedError("provide a query or a domain to search for", requestId);
+    const raw = await this.vault.search({ query: args.query, url: args.domain });
+    const visible = raw.filter((i) => this.engine.isVisible(i));
+    const max = this.policy.search.max_results;
+    const results = visible.slice(0, max).map((i) => {
+      const scope = this.engine.scopeFor(i)!;
+      return {
+        id: i.id,
+        name: i.name,
+        domains: domainsOf(i),
+        scope: scope.name,
+        approval: scope.approval,
+        available_fields: scope.fields.filter((f) => (f === "totp" ? i.hasTotp : f === "password" ? i.hasPassword : true)),
+        ...(this.policy.search.expose_usernames ? { username: i.username } : {}),
+      };
+    });
+    this.audit.write({
+      request_id: requestId,
+      tool: "search_logins",
+      event: "released",
+      detail: `query=${JSON.stringify(args.query ?? null)} domain=${JSON.stringify(args.domain ?? null)} results=${results.length}`,
+    });
+    return { results, truncated: visible.length > max };
+  }
+
+  private async resolveItems(ids: string[], requestId: string, tool: string): Promise<ItemSummary[]> {
+    const unique = [...new Set(ids.map((i) => i.toLowerCase()))];
+    const items: ItemSummary[] = [];
+    for (const id of unique) {
+      const s = UUID_RE.test(id) ? await this.vault.getSummary(id) : null;
+      if (!s || !this.engine.isVisible(s)) {
+        this.audit.write({ request_id: requestId, tool, event: "denied", reasons: [`unknown or out-of-scope item ${id}`] });
+        throw new DeniedError(`item ${id} not found or not in any allowed scope`, requestId);
+      }
+      items.push(s);
+    }
+    return items;
+  }
+
+  private async gate(
+    requestId: string,
+    tool: string,
+    action: string,
+    items: ItemSummary[],
+    decision: Decision,
+    agentReason: string,
+    extra: { fields?: string[]; changes?: Record<string, string> } = {},
+  ): Promise<string> {
+    const auditItems = items.map((i) => ({ id: i.id, name: i.name, scope: decision.scopes[i.id] }));
+    this.audit.write({
+      request_id: requestId,
+      tool,
+      event: "decided",
+      items: auditItems,
+      fields: extra.fields,
+      outcome: decision.outcome,
+      reasons: decision.reasons,
+      agent_reason: agentReason,
+    });
+    if (decision.outcome === "deny") {
+      throw new DeniedError(`denied by policy: ${decision.reasons.join("; ")}`, requestId);
+    }
+    if (decision.outcome === "allow") return "policy";
+
+    const req: ApprovalRequest = {
+      id: requestId,
+      action,
+      tool,
+      agentReason,
+      policyReasons: decision.reasons,
+      items: items.map((i) => ({ id: i.id, name: i.name, scope: decision.scopes[i.id] ?? "?", domains: domainsOf(i) })),
+      fields: extra.fields,
+      changes: extra.changes,
+      createdAt: Date.now(),
+    };
+    const result = await this.approvals.request(req);
+    this.audit.write({
+      request_id: requestId,
+      tool,
+      event: result.approved ? "approved" : "denied",
+      approver: result.via,
+      detail: result.note,
+    });
+    if (!result.approved) throw new DeniedError(`the user did not approve this request (${result.note ?? result.via})`, requestId);
+    return result.via;
+  }
+
+  async requestCredentials(args: { item_ids: string[]; fields: SecretField[]; reason: string }) {
+    const requestId = randomUUID();
+    const tool = "request_credentials";
+    this.audit.write({ request_id: requestId, tool, event: "requested", fields: args.fields, agent_reason: args.reason, detail: `item_ids=${args.item_ids.join(",")}` });
+    const items = await this.resolveItems(args.item_ids, requestId, tool);
+    const fields = [...new Set(args.fields)];
+    const decision = this.engine.evaluateRead(items, fields);
+    const via = await this.gate(requestId, tool, items.length > 1 ? `Read ${items.length} logins` : "Read login", items, decision, args.reason, { fields });
+
+    const out = [];
+    for (const s of items) {
+      const full = await this.vault.getItem(s.id);
+      if (!full) throw new DeniedError(`item ${s.id} disappeared from the vault`, requestId);
+      const entry: Record<string, unknown> = { id: full.id, name: full.name };
+      for (const f of fields) {
+        if (f === "username") entry.username = full.username;
+        else if (f === "password") entry.password = full.password;
+        else if (f === "uris") entry.uris = full.uris;
+        else if (f === "notes") entry.notes = full.notes;
+        else if (f === "totp") entry.totp = full.totpSeed ? await this.vault.getTotp(full.id) : null;
+      }
+      out.push(entry);
+    }
+    this.engine.recordRelease(items);
+    this.audit.write({ request_id: requestId, tool, event: "released", items: items.map((i) => ({ id: i.id, name: i.name })), fields, approver: via });
+    return { request_id: requestId, approved_by: via, items: out };
+  }
+
+  async getTotp(args: { item_id: string; reason: string }) {
+    const requestId = randomUUID();
+    const tool = "get_totp";
+    this.audit.write({ request_id: requestId, tool, event: "requested", fields: ["totp"], agent_reason: args.reason, detail: `item_id=${args.item_id}` });
+    const [item] = await this.resolveItems([args.item_id], requestId, tool);
+    if (!item.hasTotp) throw new DeniedError("this login has no TOTP configured", requestId);
+    const decision = this.engine.evaluateRead([item], ["totp"]);
+    const via = await this.gate(requestId, tool, "Get 2FA code", [item], decision, args.reason, { fields: ["totp"] });
+    const code = await this.vault.getTotp(item.id);
+    if (!code) throw new DeniedError("could not generate a TOTP code", requestId);
+    this.engine.recordRelease([item]);
+    this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: item.id, name: item.name }], fields: ["totp"], approver: via });
+    return { request_id: requestId, approved_by: via, id: item.id, name: item.name, code: code.code, expires_in_seconds: code.expiresIn };
+  }
+
+  private async folderIdByName(name: string | undefined | null, requestId: string): Promise<string | null | undefined> {
+    if (name === undefined) return undefined;
+    if (name === null || name === "" || name === "(none)") return null;
+    const f = (await this.vault.listFolders()).find((x) => x.name.toLowerCase() === name.toLowerCase());
+    if (!f) throw new DeniedError(`folder "${name}" does not exist`, requestId);
+    return f.id;
+  }
+
+  private static redact(n: Partial<NewLogin> & { folder?: string | null }): Record<string, string> {
+    const c: Record<string, string> = {};
+    if (n.name !== undefined) c.name = n.name;
+    if (n.username !== undefined) c.username = n.username;
+    if (n.password !== undefined) c.password = `(new password, ${n.password.length} chars)`;
+    if (n.uris !== undefined) c.uris = n.uris.join(", ");
+    if (n.totp !== undefined) c.totp = "(new TOTP secret)";
+    if (n.notes !== undefined) c.notes = n.notes;
+    if (n.folder !== undefined) c.folder = n.folder ?? "(none)";
+    return c;
+  }
+
+  private async write(op: WriteOp, tool: string, action: string, target: ItemSummary, after: ItemSummary | null, reason: string, changes: Record<string, string>, requestId: string) {
+    let decision = this.engine.evaluateWrite(op, target);
+    if (after && decision.outcome !== "deny") {
+      // An edit must keep the item inside an allowed scope (no moving items out of the agent's reach, or into it).
+      const afterDecision = this.engine.evaluateWrite(op, after);
+      if (afterDecision.outcome === "deny") decision = { ...afterDecision, reasons: ["after this change the item would leave the allowed scopes", ...afterDecision.reasons] };
+    }
+    return this.gate(requestId, tool, action, [target], decision, reason, { changes });
+  }
+
+  async createLogin(args: Omit<NewLogin, "folderId"> & { folder?: string | null; reason: string }) {
+    const requestId = randomUUID();
+    const tool = "create_login";
+    this.audit.write({ request_id: requestId, tool, event: "requested", agent_reason: args.reason, detail: `name=${JSON.stringify(args.name)}` });
+    const folderId = await this.folderIdByName(args.folder, requestId);
+    const draft: ItemSummary = {
+      id: "(new)",
+      name: args.name,
+      folderId: folderId ?? null,
+      folderName: folderId ? (args.folder ?? null) : null,
+      organizationId: null,
+      collectionIds: [],
+      uris: args.uris ?? [],
+      hasTotp: !!args.totp,
+      hasPassword: !!args.password,
+      reprompt: false,
+      username: args.username ?? null,
+    };
+    const via = await this.write("create", tool, "Create login", draft, null, args.reason, Broker.redact(args), requestId);
+    const created = await this.vault.create({ ...args, folderId: folderId ?? null });
+    this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: created.id, name: created.name }], approver: via });
+    return { request_id: requestId, approved_by: via, id: created.id, name: created.name };
+  }
+
+  async updateLogin(args: { item_id: string; changes: LoginPatch & { folder?: string | null }; reason: string }) {
+    const requestId = randomUUID();
+    const tool = "update_login";
+    this.audit.write({ request_id: requestId, tool, event: "requested", agent_reason: args.reason, detail: `item_id=${args.item_id} fields=${Object.keys(args.changes).join(",")}` });
+    const [item] = await this.resolveItems([args.item_id], requestId, tool);
+    const { folder, folderId: _ignored, ...rest } = args.changes;
+    const patch: LoginPatch = { ...rest };
+    const newFolderId = await this.folderIdByName(folder, requestId);
+    if (newFolderId !== undefined) patch.folderId = newFolderId;
+    if (Object.keys(patch).length === 0) throw new DeniedError("no changes given", requestId);
+    const after: ItemSummary = {
+      ...item,
+      name: patch.name ?? item.name,
+      uris: patch.uris ?? item.uris,
+      folderId: patch.folderId !== undefined ? patch.folderId : item.folderId,
+      folderName: patch.folderId !== undefined ? (patch.folderId ? (folder ?? null) : null) : item.folderName,
+    };
+    const via = await this.write("edit", tool, "Edit login", item, after, args.reason, Broker.redact({ ...rest, folder }), requestId);
+    const updated = await this.vault.update(item.id, patch);
+    this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: updated.id, name: updated.name }], approver: via });
+    return { request_id: requestId, approved_by: via, id: updated.id, name: updated.name };
+  }
+
+  async deleteLogin(args: { item_id: string; reason: string }) {
+    const requestId = randomUUID();
+    const tool = "delete_login";
+    this.audit.write({ request_id: requestId, tool, event: "requested", agent_reason: args.reason, detail: `item_id=${args.item_id}` });
+    const [item] = await this.resolveItems([args.item_id], requestId, tool);
+    const via = await this.write("delete", tool, "Delete login (moves to trash)", item, null, args.reason, {}, requestId);
+    await this.vault.delete(item.id);
+    this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: item.id, name: item.name }], approver: via });
+    return { request_id: requestId, approved_by: via, deleted: item.id, note: "moved to Bitwarden trash; restorable for 30 days" };
+  }
+}
