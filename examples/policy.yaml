@@ -102,3 +102,27 @@ scopes:
     match: { names: ["Staging *"] }
     fields: [username, password]
     approval: manual
+
+# Remote mode (`bitwarden-mcp serve-http`): Streamable HTTP + OAuth 2.1, for claude.ai web/mobile and remote agents.
+# The server refuses to start in remote mode without this section.
+# remote:
+#   public_url: https://bw.example.com        # your HTTPS origin; the MCP URL to give Claude is https://bw.example.com/mcp
+#   host: 127.0.0.1                           # keep loopback and put Caddy/nginx in front for TLS
+#   port: 8787
+#   # Generate with:  printf '%s' 'a long owner passphrase' | npx bitwarden-mcp hash-passphrase
+#   owner_passphrase_hash: "scrypt$32768$8$1$..."
+#   access_token_ttl_seconds: 3600
+#   refresh_token_ttl_days: 30
+#   # Default: Claude's hosted callback plus Claude Code's loopback redirect.
+#   # allowed_redirect_uris: [https://claude.ai/api/mcp/auth_callback, http://localhost/callback, http://127.0.0.1/callback]
+#   # Optional: only accept MCP calls from Anthropic (claude.ai) and your own IPs.
+#   # allowed_client_ips: [160.79.104.0/21]
+#   # Who a connection acts as; you pick one on the consent page. Omit for one "owner" identity with every scope.
+#   identities:
+#     - name: claude-web
+#       description: Claude on web and phone, dev accounts only
+#       scopes: [dev-tools]
+#       allow_writes: false
+#     - name: claude-code
+#       description: Claude Code on my laptop
+#       scopes: [dev-tools, staging]

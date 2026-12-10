@@ -17,6 +17,9 @@ import { registerTools } from "./server.js";
 import { randomUUID } from "node:crypto";
 import { redact } from "./redact.js";
 import { makeUnlocker, readPasswordFileStrict } from "./unlock.js";
+import { createRemoteApp } from "./remote/http.js";
+import { revokeAllGrants } from "./remote/oauth.js";
+import type { BuiltVault } from "./vault/factory.js";
 import { createVault } from "./vault/factory.js";
 import { LockingVault } from "./vault/locking.js";
 import { VaultSession } from "./vault/session.js";
@@ -47,6 +50,21 @@ async function main() {
     const pin = readFileSync(0, "utf8").trim();
     if (pin.length < 6) throw new Error("use a PIN/passphrase of at least 6 characters (pipe it on stdin)");
     process.stdout.write(hashPin(pin) + "\n");
+    return;
+  }
+
+  if (cmd === "hash-passphrase") {
+    const pass = readFileSync(0, "utf8").replace(/\r?\n$/, "");
+    if (pass.length < 12) throw new Error("use an owner passphrase of at least 12 characters (pipe it on stdin)");
+    process.stdout.write(hashPin(pass) + "\n");
+    return;
+  }
+
+  if (cmd === "revoke-grants") {
+    const remote = loadPolicy(policyPath).policy.remote;
+    if (!remote) throw new Error("the policy has no remote section");
+    const n = revokeAllGrants(expandHome(remote.state_path), process.argv.includes("--clients"));
+    process.stdout.write(`revoked ${n} grant(s)${process.argv.includes("--clients") ? " and removed all registered clients" : ""}\n`);
     return;
   }
 
@@ -98,68 +116,57 @@ async function main() {
     return;
   }
 
+  if (demo) log("running in --demo mode with a fake vault");
+
+  if (cmd === "serve-http") {
+    if (!policy.remote) {
+      throw new Error("refusing to start remote mode: add a `remote:` section (public_url, owner_passphrase_hash) to the policy. See README → Remote mode.");
+    }
+    const web = await buildWebChannel(policy, false); // headless server: never try to open a browser
+    const audit = new AuditLog(expandHome(policy.audit.path));
+    // Unlock approvals (unlock_approval: manual) can't use elicitation here: there may be no client session.
+    const unlockChannels = policy.approval.channels.flatMap((c): ApprovalChannel[] => (c === "elicitation" ? [] : c === "web" ? [web] : push[c] ? [push[c]!] : []));
+    const unlockRouter = new ApprovalRouter(unlockChannels, policy.approval.timeout_seconds * 1000, policy.approval.push.map((c) => push[c]!));
+    const { vault, session } = await wireVault(policy, built, { router: unlockRouter, web, audit, openBrowser: false });
+    const remote = createRemoteApp({
+      policy,
+      vault,
+      session,
+      audit,
+      channels: { web, ...push },
+      alsoNotify: policy.approval.push.map((c) => push[c]!),
+      grants,
+      version: VERSION,
+      log,
+    });
+    push.telegram?.start();
+    const { port, close } = await remote.listen();
+    log(`remote mode ready: listening on ${policy.remote.host}:${port}, MCP endpoint ${remote.resource.href}`);
+    const shutdown = async () => {
+      await session?.close();
+      await Promise.race([Promise.all([close(), web.stop(), push.telegram?.stop()]), new Promise((r) => setTimeout(r, 2000))]);
+      process.exit(0);
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    return;
+  }
+
   const mcp = new McpServer({ name: "bitwarden-mcp", version: VERSION }, { capabilities: { tools: {} } });
-  const webCfg = policy.approval.web;
-  const web = new WebChannel({
-    host: webCfg.host,
-    port: webCfg.port,
-    openBrowser: webCfg.open_browser,
-    pinHash: webCfg.pin_hash,
-    log,
-    publicUrl: webCfg.public_url,
-    passkeys: webCfg.public_url
-      ? {
-          auth: new PasskeyAuth({ origin: webCfg.public_url, store: new PasskeyStore(expandHome(webCfg.passkeys.store)) }),
-          perApproval: webCfg.passkeys.per_approval,
-          sessionIdleMs: webCfg.passkeys.session_idle_minutes * 60_000,
-          sessionMaxMs: webCfg.passkeys.session_max_hours * 3_600_000,
-          enroll: process.argv.includes("--enroll-passkey"),
-        }
-      : undefined,
-  });
-  // In public mode the page is your way in from your phone, so it's always up (and prints the enrollment link if needed).
-  if (webCfg.public_url) await web.start();
+  const web = await buildWebChannel(policy, policy.approval.web.open_browser);
   const elicitation = new ElicitationChannel(mcp.server);
   const channels: ApprovalChannel[] = policy.approval.channels.map((c) => (c === "elicitation" ? elicitation : c === "web" ? web : push[c]!));
   const alsoNotify = policy.approval.push.map((c) => push[c]!);
   const router = new ApprovalRouter(channels, policy.approval.timeout_seconds * 1000, alsoNotify);
   const audit = new AuditLog(expandHome(policy.audit.path));
 
-  let vault: VaultBackend = built.backend;
-  let session: VaultSession | undefined;
-  if (!built.lockable) {
-    log("running in --demo mode with a fake vault");
-  } else {
-    const lockable = built.lockable;
-    session = new VaultSession(lockable, {
-      idleLockMs: v.idle_lock_minutes * 60_000,
-      maxUnlockedMs: v.max_unlocked_minutes * 60_000,
-      retryCooldownMs: v.retry_cooldown_seconds * 1000,
-      log,
-      onEvent: (e) => audit.write({ request_id: randomUUID(), tool: "vault", event: e.event, detail: e.detail }),
-    });
-    session.setUnlocker(
-      makeUnlocker({
-        mode: v.unlock,
-        passwordFile: v.password_file,
-        approval: v.unlock_approval,
-        router,
-        web,
-        elicitation: policy.approval.channels.includes("elicitation") ? elicitation : undefined,
-        timeoutMs: v.unlock_timeout_seconds * 1000,
-        maxAttempts: v.max_password_attempts,
-        openBrowser: webCfg.open_browser,
-        log,
-      }),
-    );
-    vault = new LockingVault(built.backend, session);
-    if (envSessionKey && built.bw) {
-      if (await built.bw.adopt(envSessionKey)) session.markUnlocked("BW_SESSION from the environment");
-      else log("warning: BW_SESSION was set but the CLI doesn't accept it; the vault will be unlocked on first use instead");
-    }
-    if ((await lockable.setupState?.()) === "needs_setup") log(`warning: ${lockable.setupHint ?? "the vault is not set up yet"}`);
-    else if (!session.isUnlocked()) log(`vault is locked; it will be unlocked on first use (${v.unlock === "prompt" ? "you'll be asked for the master password" : "from the password file"})`);
-  }
+  const { vault, session } = await wireVault(policy, built, {
+    router,
+    web,
+    audit,
+    elicitation: policy.approval.channels.includes("elicitation") ? elicitation : undefined,
+    openBrowser: policy.approval.web.open_browser,
+  });
 
   const broker = new Broker(policy, vault, router, audit, undefined, grants);
   push.telegram?.start();
@@ -175,6 +182,69 @@ async function main() {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+}
+
+/** Wraps a lockable backend in a VaultSession (on-demand unlock, idle lock) and wires up how it gets unlocked. */
+async function wireVault(
+  policy: Policy,
+  built: BuiltVault,
+  o: { router: ApprovalRouter; web: WebChannel; audit: AuditLog; elicitation?: ElicitationChannel; openBrowser: boolean },
+): Promise<{ vault: VaultBackend; session?: VaultSession }> {
+  if (!built.lockable) return { vault: built.backend };
+  const v = policy.vault;
+  const lockable = built.lockable;
+  const session = new VaultSession(lockable, {
+    idleLockMs: v.idle_lock_minutes * 60_000,
+    maxUnlockedMs: v.max_unlocked_minutes * 60_000,
+    retryCooldownMs: v.retry_cooldown_seconds * 1000,
+    log,
+    onEvent: (e) => o.audit.write({ request_id: randomUUID(), tool: "vault", event: e.event, detail: e.detail }),
+  });
+  session.setUnlocker(
+    makeUnlocker({
+      mode: v.unlock,
+      passwordFile: v.password_file,
+      approval: v.unlock_approval,
+      router: o.router,
+      web: o.web,
+      elicitation: o.elicitation,
+      timeoutMs: v.unlock_timeout_seconds * 1000,
+      maxAttempts: v.max_password_attempts,
+      openBrowser: o.openBrowser,
+      log,
+    }),
+  );
+  if (envSessionKey && built.bw) {
+    if (await built.bw.adopt(envSessionKey)) session.markUnlocked("BW_SESSION from the environment");
+    else log("warning: BW_SESSION was set but the CLI doesn't accept it; the vault will be unlocked on first use instead");
+  }
+  if ((await lockable.setupState?.()) === "needs_setup") log(`warning: ${lockable.setupHint ?? "the vault is not set up yet"}`);
+  else if (!session.isUnlocked()) log(`vault is locked; it will be unlocked on first use (${v.unlock === "prompt" ? "you'll be asked for the master password" : "from the password file"})`);
+  return { vault: new LockingVault(built.backend, session), session };
+}
+
+async function buildWebChannel(policy: Policy, openBrowser: boolean): Promise<WebChannel> {
+  const webCfg = policy.approval.web;
+  const web = new WebChannel({
+    host: webCfg.host,
+    port: webCfg.port,
+    openBrowser,
+    pinHash: webCfg.pin_hash,
+    log,
+    publicUrl: webCfg.public_url,
+    passkeys: webCfg.public_url
+      ? {
+          auth: new PasskeyAuth({ origin: webCfg.public_url, store: new PasskeyStore(expandHome(webCfg.passkeys.store)) }),
+          perApproval: webCfg.passkeys.per_approval,
+          sessionIdleMs: webCfg.passkeys.session_idle_minutes * 60_000,
+          sessionMaxMs: webCfg.passkeys.session_max_hours * 3_600_000,
+          enroll: process.argv.includes("--enroll-passkey"),
+        }
+      : undefined,
+  });
+  // In public mode the page is your way in from your phone, so it's always up (and prints the enrollment link if needed).
+  if (webCfg.public_url) await web.start();
+  return web;
 }
 
 function secretFromEnv(name: string, what: string): string {

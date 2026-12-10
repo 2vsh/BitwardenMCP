@@ -1,0 +1,404 @@
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { GrantStore } from "../src/approval/grants.js";
+import { hashPin } from "../src/approval/pin.js";
+import { StaticChannel } from "../src/approval/types.js";
+import type { AuditEvent } from "../src/audit/log.js";
+import { parsePolicy } from "../src/config.js";
+import { demoVault } from "../src/demo.js";
+import { createRemoteApp } from "../src/remote/http.js";
+import { policyForIdentity } from "../src/remote/identity.js";
+import { revokeAllGrants } from "../src/remote/oauth.js";
+import { examplePolicyText, IDS } from "./helpers.js";
+
+const PASS = "correct horse battery staple";
+const PASS_HASH = hashPin(PASS);
+const REDIRECT = "http://127.0.0.1:9999/callback";
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve) => {
+    const s = createServer().listen(0, "127.0.0.1", () => {
+      const p = (s.address() as { port: number }).port;
+      s.close(() => resolve(p));
+    });
+  });
+}
+
+function remotePolicy(port: number, statePath: string, extra = "") {
+  return `${examplePolicyText}
+remote:
+  public_url: http://127.0.0.1:${port}
+  port: ${port}
+  owner_passphrase_hash: "${PASS_HASH}"
+  state_path: ${statePath}
+  identities:
+    - name: dev-only
+      description: Developer tools only
+      scopes: [dev-tools]
+    - name: full
+${extra}`;
+}
+
+const b64url = (b: Buffer) => b.toString("base64url");
+function pkce() {
+  const verifier = b64url(randomBytes(32));
+  return { verifier, challenge: b64url(createHash("sha256").update(verifier).digest()) };
+}
+
+describe("remote mode (Streamable HTTP + OAuth 2.1)", () => {
+  let base: string;
+  let close: () => Promise<void>;
+  let statePath: string;
+  let remote: ReturnType<typeof createRemoteApp>;
+  const audit: AuditEvent[] = [];
+
+  beforeAll(async () => {
+    const port = await freePort();
+    statePath = join(mkdtempSync(join(tmpdir(), "bwmcp-")), "oauth-state.json");
+    const policy = parsePolicy(remotePolicy(port, statePath));
+    remote = createRemoteApp({
+      policy,
+      vault: demoVault(),
+      audit: { write: (e) => audit.push(e) },
+      channels: { web: new StaticChannel(false, "web") },
+      version: "test",
+    });
+    const l = await remote.listen();
+    close = l.close;
+    base = `http://127.0.0.1:${port}`;
+  });
+  afterAll(async () => close?.());
+
+  async function register(redirect = REDIRECT) {
+    const r = await fetch(`${base}/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ client_name: "Test client", redirect_uris: [redirect], token_endpoint_auth_method: "none" }),
+    });
+    return { status: r.status, body: (await r.json()) as { client_id: string; error?: string } };
+  }
+
+  async function startAuthorize(clientId: string, challenge: string, extra: Record<string, string> = {}) {
+    const q = new URLSearchParams({
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: REDIRECT,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: "xyz",
+      resource: `${base}/mcp`,
+      ...extra,
+    });
+    const r = await fetch(`${base}/authorize?${q}`, { redirect: "manual" });
+    const html = await r.text();
+    return { r, html, pending: /name="pending" value="([^"]+)"/.exec(html)?.[1] };
+  }
+
+  async function consent(pending: string, passphrase: string, identity: string, decision = "approve") {
+    return fetch(`${base}/oauth/consent`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ pending, passphrase, identity, decision }),
+    });
+  }
+
+  async function exchange(clientId: string, code: string, verifier: string) {
+    const r = await fetch(`${base}/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", client_id: clientId, code, code_verifier: verifier, redirect_uri: REDIRECT, resource: `${base}/mcp` }),
+    });
+    return { status: r.status, body: (await r.json()) as Record<string, string> };
+  }
+
+  async function connectFlow(identity: string) {
+    const { body: client } = await register();
+    const { verifier, challenge } = pkce();
+    const { pending } = await startAuthorize(client.client_id, challenge);
+    const res = await consent(pending!, PASS, identity);
+    const code = new URL(res.headers.get("location")!).searchParams.get("code")!;
+    const { body } = await exchange(client.client_id, code, verifier);
+    return { clientId: client.client_id, tokens: body };
+  }
+
+  async function mcpClient(accessToken: string, answer?: "approve" | "deny") {
+    const client = new Client({ name: "t", version: "0" }, { capabilities: answer ? { elicitation: { form: {} } } : {} });
+    if (answer) client.setRequestHandler(ElicitRequestSchema, async () => ({ action: "accept", content: { decision: answer } }));
+    const transport = new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
+    });
+    await client.connect(transport);
+    return { client, transport };
+  }
+
+  const text = (r: unknown) => (r as { content: { text: string }[] }).content[0].text;
+
+  it("publishes protected resource and authorization server metadata", async () => {
+    const prm = await (await fetch(`${base}/.well-known/oauth-protected-resource/mcp`)).json();
+    expect(prm.resource).toBe(`${base}/mcp`);
+    expect(prm.authorization_servers[0]).toMatch(new RegExp(`^${base}/?$`));
+    const as = await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json();
+    expect(as.code_challenge_methods_supported).toEqual(["S256"]);
+    expect(as.registration_endpoint).toBe(`${base}/register`);
+  });
+
+  it("answers unauthenticated MCP calls with 401 and a resource_metadata pointer", async () => {
+    const r = await fetch(`${base}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    expect(r.status).toBe(401);
+    expect(r.headers.get("www-authenticate")).toMatch(/resource_metadata="[^"]+\/\.well-known\/oauth-protected-resource\/mcp"/);
+  });
+
+  it("rejects bogus and garbage bearer tokens", async () => {
+    const r = await fetch(`${base}/mcp`, { method: "POST", headers: { authorization: "Bearer nope", "content-type": "application/json" }, body: "{}" });
+    expect(r.status).toBe(401);
+  });
+
+  it("refuses client registration with a redirect URI outside the allowlist", async () => {
+    const { status, body } = await register("https://evil.example/callback");
+    expect(status).toBe(400);
+    expect(body.error).toBe("invalid_client_metadata");
+    expect((await register("https://claude.ai/api/mcp/auth_callback")).status).toBe(201);
+    expect((await register("http://localhost:4123/callback")).status).toBe(201);
+  });
+
+  it("shows a consent page that names the redirect host, with strict CSP", async () => {
+    const { body: client } = await register();
+    const { r, html } = await startAuthorize(client.client_id, pkce().challenge);
+    expect(r.status).toBe(200);
+    expect(html).toContain("127.0.0.1:9999");
+    expect(html).toContain("dev-only");
+    expect(r.headers.get("content-security-policy")).toMatch(/default-src 'none'.*frame-ancestors 'none'/);
+    expect(r.headers.get("x-frame-options")).toBe("DENY");
+  });
+
+  it("escapes a hostile client name on the consent page", async () => {
+    const r = await fetch(`${base}/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ client_name: "<script>alert(1)</script>", redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }),
+    });
+    const client = (await r.json()) as { client_id: string };
+    const { html } = await startAuthorize(client.client_id, pkce().challenge);
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).toContain("&lt;script&gt;");
+  });
+
+  it("refuses tokens for another resource (audience)", async () => {
+    const { body: client } = await register();
+    const { r } = await startAuthorize(client.client_id, pkce().challenge, { resource: "https://other.example/mcp" });
+    expect(r.status).toBe(302);
+    const loc = new URL(r.headers.get("location")!);
+    expect(loc.searchParams.get("error")).toBe("invalid_target");
+  });
+
+  it("needs the owner passphrase, and a deny sends access_denied", async () => {
+    const { body: client } = await register();
+    const { pending } = await startAuthorize(client.client_id, pkce().challenge);
+    const wrong = await consent(pending!, "wrong passphrase!!", "full");
+    expect(wrong.status).toBe(400);
+    expect(await wrong.text()).toContain("Wrong passphrase");
+    const denied = await consent(pending!, "", "full", "deny");
+    const loc = new URL(denied.headers.get("location")!);
+    expect(loc.searchParams.get("error")).toBe("access_denied");
+    expect(loc.searchParams.get("state")).toBe("xyz");
+    expect(audit.some((e) => e.tool === "oauth_consent" && e.detail === "wrong owner passphrase")).toBe(true);
+  });
+
+  it("refuses cross-origin consent posts", async () => {
+    const r = await fetch(`${base}/oauth/consent`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://evil.example" },
+      body: new URLSearchParams({ pending: "x", passphrase: PASS, identity: "full", decision: "approve" }),
+    });
+    expect(r.status).toBe(403);
+  });
+
+  it("enforces PKCE and burns the code after a wrong verifier", async () => {
+    const { body: client } = await register();
+    const { verifier, challenge } = pkce();
+    const { pending } = await startAuthorize(client.client_id, challenge);
+    const res = await consent(pending!, PASS, "full");
+    expect(res.status).toBe(302);
+    const loc = new URL(res.headers.get("location")!);
+    expect(loc.searchParams.get("state")).toBe("xyz");
+    expect(loc.searchParams.get("iss")).toMatch(new RegExp(`^${base}`));
+    const code = loc.searchParams.get("code")!;
+    expect((await exchange(client.client_id, code, pkce().verifier)).body.error).toBe("invalid_grant");
+    expect((await exchange(client.client_id, code, verifier)).body.error).toBe("invalid_grant");
+  });
+
+  it("a code can only be redeemed once", async () => {
+    const { body: client } = await register();
+    const { verifier, challenge } = pkce();
+    const { pending } = await startAuthorize(client.client_id, challenge);
+    const code = new URL((await consent(pending!, PASS, "full")).headers.get("location")!).searchParams.get("code")!;
+    expect((await exchange(client.client_id, code, verifier)).status).toBe(200);
+    expect((await exchange(client.client_id, code, verifier)).body.error).toBe("invalid_grant");
+  });
+
+  it("serves MCP to an authorized client, limited to its identity's scopes", async () => {
+    const { tokens } = await connectFlow("dev-only");
+    expect(tokens.access_token).toMatch(/^bwmcp_at_/);
+    expect(JSON.parse(readFileSync(statePath, "utf8")).grants).toBeTypeOf("object");
+    expect(readFileSync(statePath, "utf8")).not.toContain(tokens.refresh_token);
+    if (process.platform !== "win32") expect(statSync(statePath).mode & 0o077).toBe(0);
+
+    const { client } = await mcpClient(tokens.access_token);
+    const scopes = JSON.parse(text(await client.callTool({ name: "list_scopes", arguments: {} })));
+    expect(scopes.scopes.map((s: { name: string }) => s.name)).toEqual(["dev-tools"]);
+
+    const totp = await client.callTool({ name: "get_totp", arguments: { item_id: IDS.github, reason: "2FA prompt" } });
+    expect(JSON.parse(text(totp)).code).toMatch(/^\d{6}$/);
+
+    const staging = await client.callTool({ name: "request_credentials", arguments: { item_ids: [IDS.staging], fields: ["password"], reason: "check" } });
+    expect(staging.isError).toBe(true);
+    expect(text(staging)).toMatch(/not found or not in any allowed scope/);
+
+    const released = audit.find((e) => e.tool === "get_totp" && e.event === "released");
+    expect(released?.actor?.identity).toBe("dev-only");
+    await client.close();
+  });
+
+  it("asks for approval in-chat over HTTP (elicitation), and falls back when the client can't", async () => {
+    const { tokens } = await connectFlow("full");
+    const args = { name: "request_credentials", arguments: { item_ids: [IDS.staging], fields: ["password"], reason: "check staging" } };
+    const yes = await mcpClient(tokens.access_token, "approve");
+    const ok = await yes.client.callTool(args);
+    expect(JSON.parse(text(ok)).items[0].password).toBe("demo-staging-pw");
+    expect(JSON.parse(text(ok)).approved_by).toBe("elicitation");
+    const no = await mcpClient(tokens.access_token);
+    const denied = await no.client.callTool(args);
+    expect(denied.isError).toBe(true); // fallback "web" channel in this test always denies
+    await yes.client.close();
+    await no.client.close();
+  });
+
+  it("binds a session to the grant that opened it", async () => {
+    const a = await connectFlow("full");
+    const b = await connectFlow("full");
+    const { transport } = await mcpClient(a.tokens.access_token);
+    const sid = transport.sessionId!;
+    const r = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${b.tokens.access_token}`,
+        "mcp-session-id": sid,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "2025-06-18",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(r.status).toBe(404);
+  });
+
+  it("rotates refresh tokens and revokes the grant when an old one is reused", async () => {
+    const { clientId, tokens } = await connectFlow("full");
+    const refresh = (rt: string) =>
+      fetch(`${base}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: rt }),
+      }).then(async (r) => ({ status: r.status, body: (await r.json()) as Record<string, string> }));
+
+    const first = await refresh(tokens.refresh_token);
+    expect(first.status).toBe(200);
+    expect(first.body.refresh_token).not.toBe(tokens.refresh_token);
+
+    // The old access token died with the rotation.
+    const old = await fetch(`${base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${tokens.access_token}`, "content-type": "application/json" }, body: "{}" });
+    expect(old.status).toBe(401);
+
+    const reuse = await refresh(tokens.refresh_token);
+    expect(reuse.body.error).toBe("invalid_grant");
+    // Theft response: the whole grant is gone, including the newest tokens.
+    expect((await refresh(first.body.refresh_token)).body.error).toBe("invalid_grant");
+    const r = await fetch(`${base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${first.body.access_token}`, "content-type": "application/json" }, body: "{}" });
+    expect(r.status).toBe(401);
+  });
+
+  it("revoke-grants takes effect on a running server", async () => {
+    const { tokens } = await connectFlow("full");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(revokeAllGrants(statePath, false)).toBeGreaterThan(0);
+    const r = await fetch(`${base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${tokens.access_token}`, "content-type": "application/json" }, body: "{}" });
+    expect(r.status).toBe(401);
+  });
+
+  it("rejects requests for other Host headers (DNS rebinding)", async () => {
+    const status = await new Promise<number>((resolve, reject) => {
+      const u = new URL(base);
+      const req = httpRequest({ host: u.hostname, port: u.port, path: "/.well-known/oauth-authorization-server", headers: { host: "attacker.example" } }, (res) => {
+        res.resume();
+        resolve(res.statusCode!);
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    expect(status).toBe(421);
+  });
+
+  it("locks consent after repeated wrong passphrases", async () => {
+    const { body: client } = await register();
+    for (let i = 0; i < 5; i++) {
+      const { pending } = await startAuthorize(client.client_id, pkce().challenge);
+      await consent(pending!, `wrong-${i}-passphrase`, "full");
+    }
+    const { pending } = await startAuthorize(client.client_id, pkce().challenge);
+    const r = await consent(pending!, PASS, "full");
+    expect(r.status).toBe(200);
+    expect(await r.text()).toContain("locked");
+  });
+});
+
+describe("remote config", () => {
+  it("refuses to build remote mode without a remote section", () => {
+    expect(() =>
+      createRemoteApp({ policy: parsePolicy(examplePolicyText), vault: demoVault(), audit: { write: () => {} }, channels: {}, version: "t" }),
+    ).toThrow(/remote/);
+  });
+
+  it("requires https for a public URL and a passphrase hash", () => {
+    const base = (url: string, hash = PASS_HASH) => `${examplePolicyText}\nremote:\n  public_url: ${url}\n  owner_passphrase_hash: "${hash}"\n`;
+    expect(() => parsePolicy(base("http://bw.example.com"))).toThrow(/https/);
+    expect(() => parsePolicy(base("https://bw.example.com/sub"))).toThrow(/bare origin/);
+    expect(() => parsePolicy(base("https://bw.example.com", "plaintext"))).toThrow(/hash-passphrase/);
+    expect(parsePolicy(base("https://bw.example.com")).remote?.host).toBe("127.0.0.1");
+  });
+
+  it("rejects identities that name unknown scopes", () => {
+    const t = `${examplePolicyText}\nremote:\n  public_url: https://bw.example.com\n  owner_passphrase_hash: "${PASS_HASH}"\n  identities:\n    - name: x\n      scopes: [nope]\n`;
+    expect(() => parsePolicy(t)).toThrow(/unknown scope "nope"/);
+  });
+
+  it("timed grants made for one identity don't cover another", () => {
+    const root = new GrantStore();
+    const a = root.forOwner("a");
+    const b = root.forOwner("b");
+    a.add({ itemIds: [IDS.staging], fields: ["password"], minutes: 15, via: "t", requestId: "r" });
+    expect(a.find([IDS.staging], ["password"])).not.toBeNull();
+    expect(b.find([IDS.staging], ["password"])).toBeNull();
+    expect(root.active()).toHaveLength(1);
+    expect(root.revokeAll()).toBe(1);
+    expect(a.find([IDS.staging], ["password"])).toBeNull();
+  });
+
+  it("identity filtering keeps scope order, so excluded scopes can't let items fall through", () => {
+    const policy = parsePolicy(examplePolicyText);
+    const p = policyForIdentity(policy, { name: "x", scopes: ["staging"], force_manual: true, allow_writes: false });
+    expect(p.scopes.map((s) => s.name)).toEqual(policy.scopes.map((s) => s.name));
+    expect(p.scopes.find((s) => s.name === "dev-tools")?.approval).toBe("deny");
+    expect(p.scopes.find((s) => s.name === "staging")?.writes).toEqual({ create: "deny", edit: "deny", delete: "deny" });
+    const forced = policyForIdentity(policy, { name: "y", force_manual: true, allow_writes: true });
+    expect(forced.scopes.find((s) => s.name === "dev-tools")?.approval).toBe("manual");
+  });
+});

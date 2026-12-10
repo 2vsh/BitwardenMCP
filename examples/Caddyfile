@@ -1,3 +1,29 @@
+# Two sites: the MCP endpoint (remote mode) and the approval page (public mode). Drop the one you don't use.
+
+# Caddy terminates TLS (automatic Let's Encrypt) and forwards to bitwarden-mcp on loopback.
+# Point an A record for bw.example.com at the VPS, open 443 (and 80 for the ACME challenge), then `caddy run`.
+bw.example.com {
+	encode gzip
+	# Only the MCP endpoint, OAuth endpoints and metadata are proxied. Everything else is 404.
+	@mcp path /mcp /authorize /token /register /revoke /oauth/consent /.well-known/*
+	handle @mcp {
+		reverse_proxy 127.0.0.1:8787 {
+			# Streamable HTTP uses long-lived SSE responses for approvals
+			flush_interval -1
+			transport http {
+				read_timeout 10m
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+	header {
+		Strict-Transport-Security "max-age=63072000"
+		-Server
+	}
+}
+
 # Caddy in front of the approval page in public mode (approval.web.public_url: https://approve.example.com).
 # Caddy gets and renews the TLS certificate automatically; open ports 80 and 443 only.
 approve.example.com {

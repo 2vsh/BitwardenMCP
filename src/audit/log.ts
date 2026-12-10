@@ -13,6 +13,18 @@ export interface AuditEvent {
   agent_reason?: string;
   approver?: string;
   detail?: string;
+  /** Who made the request, in remote mode: the identity chosen at consent and the OAuth client. */
+  actor?: { identity: string; client_id: string; client_name?: string };
+}
+
+/** Anything the broker can write audit events to. */
+export interface AuditSink {
+  write(e: AuditEvent): unknown;
+}
+
+/** Stamps every event with the remote caller's identity before it reaches the log. */
+export function withActor(sink: AuditSink, actor: NonNullable<AuditEvent["actor"]>): AuditSink {
+  return { write: (e) => sink.write({ ...e, actor }) };
 }
 
 export interface AuditRecord extends AuditEvent {
@@ -33,7 +45,7 @@ function hashRecord(r: Omit<AuditRecord, "hash">): string {
  * so deleting or editing a past entry breaks the chain (`bitwarden-mcp verify-audit`).
  * Secrets are never written here; callers pass ids, names, field names and reasons only.
  */
-export class AuditLog {
+export class AuditLog implements AuditSink {
   private seq = 0;
   private prev = GENESIS;
 

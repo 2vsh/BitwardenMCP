@@ -19,23 +19,39 @@ export interface Grant {
   requestId: string;
   /** Item names, for listing grants to the human. */
   labels: string[];
+  /** Remote mode: the identity the grant was made for. A grant only covers requests from the same owner. */
+  owner?: string;
 }
 
 export class GrantStore {
-  private readonly grants: Grant[] = [];
-  private nextId = 1;
+  private readonly grants: Grant[];
+  private readonly counter: { next: number };
+  private readonly owner?: string;
 
-  constructor(private readonly now: () => number = Date.now) {}
+  constructor(
+    private readonly now: () => number = Date.now,
+    shared?: { grants: Grant[]; counter: { next: number }; owner: string },
+  ) {
+    this.grants = shared?.grants ?? [];
+    this.counter = shared?.counter ?? { next: 1 };
+    this.owner = shared?.owner;
+  }
+
+  /** A view that shares storage (so listing and revoking still see everything) but only matches its owner's grants. */
+  forOwner(owner: string): GrantStore {
+    return new GrantStore(this.now, { grants: this.grants, counter: this.counter, owner });
+  }
 
   add(g: { itemIds: string[]; fields: string[]; minutes: number; via: string; requestId: string; labels?: string[] }): Grant {
     const grant: Grant = {
-      id: this.nextId++,
+      id: this.counter.next++,
       itemIds: new Set(g.itemIds.map((i) => i.toLowerCase())),
       fields: new Set(g.fields),
       expiresAt: this.now() + g.minutes * 60_000,
       via: g.via,
       requestId: g.requestId,
       labels: g.labels ?? [],
+      owner: this.owner,
     };
     this.grants.push(grant);
     return grant;
@@ -45,7 +61,7 @@ export class GrantStore {
   find(itemIds: string[], fields: string[]): Grant | null {
     this.prune();
     const ids = itemIds.map((i) => i.toLowerCase());
-    return this.grants.find((g) => ids.every((i) => g.itemIds.has(i)) && fields.every((f) => g.fields.has(f))) ?? null;
+    return this.grants.find((g) => g.owner === this.owner && ids.every((i) => g.itemIds.has(i)) && fields.every((f) => g.fields.has(f))) ?? null;
   }
 
   active(): Grant[] {
