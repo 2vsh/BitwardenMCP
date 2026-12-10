@@ -31,6 +31,7 @@ agent ──MCP──▶ tools ──▶ broker ──▶ policy engine ──�
   Timeouts, cancellations and errors are always treated as **deny**.
 - **"Approve for N minutes".** For read requests, the prompt also offers timed approvals (`approval.grants.durations_minutes`, default 15 min). A grant covers later reads of the same items and fields, or fewer, until it expires, so a login flow that needs several 2FA codes prompts you once. Grants never cover writes, items with master password re-prompt, or requests that hit a rate limit, and they live in memory only, so restarting the server revokes them. A scope can opt out with `allow_grants: false`.
 - **Audit log.** Each request, decision, approval and release is appended to `~/.bitwarden-mcp/audit.jsonl`. Each line contains the hash of the line before it, so `bitwarden-mcp verify-audit` can detect edits or deletions. Secrets are never logged.
+- **Locking.** The server starts locked and unlocks only when a request needs the vault. It locks again after `vault.idle_lock_minutes` without use (default 60, `0` = only on restart) and optionally after `vault.max_unlocked_minutes`. See [Unlocking and auto-lock](#unlocking-and-auto-lock).
 - **Vault access.** The server runs the official `bw` CLI with `execFile`, so no shell is involved. Item ids are checked to be UUIDs before they reach `bw get`, and raw CLI output is kept out of error messages. `bw serve` is never used.
 
 ## Tools
@@ -42,6 +43,8 @@ agent ──MCP──▶ tools ──▶ broker ──▶ policy engine ──�
 | `request_credentials` | Get specific fields for specific items | per policy |
 | `get_totp` | Current 2FA code and seconds until it changes | per policy |
 | `create_login` / `update_login` / `delete_login` | Change the vault (delete moves the item to trash) | always manual |
+| `vault_status` | Whether the vault is unlocked, and when it will auto-lock | none |
+| `lock_vault` | Lock the vault now | none |
 
 Each secret-bearing tool takes a `reason`. You see it in the approval prompt and it's recorded in the audit log.
 
@@ -49,8 +52,7 @@ Each secret-bearing tool takes a `reason`. You see it in the approval prompt and
 
 ```bash
 npm install -g @bitwarden/cli
-bw login
-export BW_SESSION="$(bw unlock --raw)"
+bw login            # once per machine; the server unlocks on demand after that
 
 git clone https://github.com/2vsh/BitwardenMCP && cd BitwardenMCP
 npm ci && npm run build
@@ -70,8 +72,10 @@ printf '%s' 'a long passphrase' | node dist/index.js hash-pin
 ### Claude Code
 
 ```bash
-claude mcp add bitwarden -e BW_SESSION="$BW_SESSION" -- node /path/to/BitwardenMCP/dist/index.js
+claude mcp add bitwarden -- node /path/to/BitwardenMCP/dist/index.js
 ```
+
+(Passing `BW_SESSION` still works: the server adopts it at startup, removes it from its own environment, and auto-locks it like any other unlock.)
 
 ### Claude Desktop (`claude_desktop_config.json`)
 
@@ -80,14 +84,17 @@ claude mcp add bitwarden -e BW_SESSION="$BW_SESSION" -- node /path/to/BitwardenM
   "mcpServers": {
     "bitwarden": {
       "command": "node",
-      "args": ["/path/to/BitwardenMCP/dist/index.js"],
-      "env": { "BW_SESSION": "<session key>" }
+      "args": ["/path/to/BitwardenMCP/dist/index.js"]
     }
   }
 }
 ```
 
-Try it without a vault: `node dist/index.js --demo --policy examples/policy.yaml`.
+### Try it without a vault
+
+```bash
+node dist/index.js --demo --policy examples/policy.yaml
+```
 
 ### Approving from your phone (public mode with passkeys)
 
@@ -122,6 +129,30 @@ When the server runs on a VPS, or your MCP client can't show approval prompts (e
 To add a passkey on another device, either use *Add another passkey* within 5 minutes of signing in, or restart with `--enroll-passkey` for a fresh one-time link. To remove one, delete its entry from `passkeys.json` and restart.
 
 What public mode enforces: the `Host` and `Origin` headers must match `public_url` (so the page only works through your proxy), the token link is disabled, passkeys require user verification, challenges are single-use and expire in 2 minutes, sign-in locks for 15 minutes after 10 failures, cookies are `__Host-`, `Secure`, `HttpOnly`, `SameSite=Strict`, sessions live in memory (a restart signs you out), and responses send HSTS. Keep the page bound to `127.0.0.1` (the default) when the proxy is on the same host; `0.0.0.0` is only accepted together with `public_url`, for proxies in another container.
+
+## Unlocking and auto-lock
+
+The vault is locked when the server starts and unlocks the first time a request needs it. Unlocking gives the agent nothing by itself: every item still goes through your scopes, so an `auto` scope (say, eBay) works with no prompt while `manual` and `deny` scopes stay gated.
+
+| `vault.unlock` | Where the master password comes from | Good for |
+|---|---|---|
+| `prompt` (default) | You type it into the unlock page. If your MCP client supports URL prompts it opens the page for you; otherwise the server opens your browser and prints the link. In [public mode](#approving-from-your-phone-public-mode-with-passkeys) that's your passkey-protected page, so it works from your phone. The password goes from that page straight to the vault (`bw unlock`) and is never stored or shown to the agent. | Your own computer, or a server you reach in public mode |
+| `password_file` | Read from a `chmod 600` file, or an encrypted systemd credential with `credential:NAME`, only at the moment of unlocking. With `unlock_approval: auto` re-unlocking is invisible; with `manual` you approve each unlock (in-chat, on the page, or by phone push). | A headless server or VPS |
+
+Auto-lock:
+
+- `idle_lock_minutes` (default 60): locks after that long with no vault use. `0` means it only locks when the server restarts.
+- `max_unlocked_minutes` (default 0, off): a hard cap on one unlock, even when busy.
+- Locking runs `bw lock` and drops the session key from memory, so the old key stops working (the file vault wipes its key).
+- After a refused, failed or timed-out unlock, the server won't prompt again for `retry_cooldown_seconds`, so a looping agent can't spam you.
+
+How secrets are handled:
+
+- The session key lives only in the server's memory and in the environment of the `bw` processes it starts. It is never written to disk or logs. A `BW_SESSION` passed at startup is removed from the server's own environment straight away.
+- The master password reaches `bw unlock` through that one process's environment (`--passwordenv`), never its command line, which other users can see in `ps`.
+- Everything the server logs is scrubbed of the live session key, and `bw` output is never included in errors.
+
+For a VPS, see [`examples/bitwarden-mcp.service`](examples/bitwarden-mcp.service): a systemd unit with an encrypted credential for the master password, no core dumps and a read-only filesystem.
 
 ## Phone approvals
 
@@ -200,7 +231,7 @@ The encryption protects you only while the server doesn't have the key. You choo
 
 With `password_file`, use `credential:NAME` and systemd `LoadCredentialEncrypted=` where you can, so the password is stored encrypted and is never in a file your service user can read at rest. Keep the password file `chmod 600`, and use a vault password that you don't use anywhere else.
 
-The idle/max-lifetime lock timers and the unlock page are shared with the Bitwarden backend (see the vault unlock settings). Until those land, the file vault unlocks at startup from `vault.password_file`, or stays locked.
+The file vault uses the same [unlocking and auto-lock](#unlocking-and-auto-lock) settings as the Bitwarden backend: it unlocks on first use (from the unlock page or `vault.password_file`) and locks after `idle_lock_minutes`.
 
 ## Security notes and limits
 
@@ -209,7 +240,8 @@ The idle/max-lifetime lock timers and the unlock page are shared with the Bitwar
 - An agent that controls your whole desktop could click the web approval page itself. Set a `pin_hash` to stop that, prefer the in-chat prompt, or use public mode with `per_approval` passkeys, which need your biometric or device PIN for each approval.
 - In public mode, `passkeys.json` holds only public keys, but anyone who can write it can add their own passkey. Keep it with `policy.yaml`, outside anything the agent can write.
 - Phone push sends what you're approving (item names, the agent's reason) to Telegram or your ntfy server. Secrets are never sent.
-- `BW_SESSION` unlocks the whole vault for this process. The policy is what limits what reaches the agent, so anyone who can read this process's environment has the vault.
+- While unlocked, the server process holds a key to the whole vault. The policy is what limits what reaches the agent, so anyone who can read this process's memory (root, or your user on a machine without ptrace protection) has the vault. Auto-lock shortens that window.
+- With `password_file`, anyone who can read that file has your master password. Prefer an encrypted systemd credential, and never put the file anywhere the agent can read.
 
 ## Roadmap
 
@@ -219,6 +251,7 @@ The idle/max-lifetime lock timers and the unlock page are shared with the Bitwar
 ## Development
 
 ```bash
-npm test         # vitest
+npm test                 # unit tests (vitest)
 npm run typecheck
+npm run test:integration # real bw CLI + Vaultwarden, see test/integration/README.md
 ```

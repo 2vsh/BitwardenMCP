@@ -43,6 +43,23 @@ interface Session {
   lastSeen: number;
 }
 
+interface PendingUnlock {
+  info: UnlockInfo;
+  tryPassword: (password: string) => Promise<boolean>;
+  attemptsLeft: number;
+  busy: boolean;
+  finish: (err?: Error) => void;
+}
+
+/** What the unlock card on the page shows. Agent-supplied text is rendered as plain text. */
+export interface UnlockInfo {
+  id: string;
+  lockedBecause: string;
+  tool?: string;
+  agentReason?: string;
+  createdAt: number;
+}
+
 const MAX_PIN_FAILURES = 5;
 const LOGIN_FAILURE_WINDOW_MS = 15 * 60_000;
 const MAX_LOGIN_FAILURES = 10;
@@ -107,6 +124,7 @@ export class WebChannel implements ApprovalChannel {
   private starting: Promise<void> | null = null;
   private readonly token = randomBytes(32).toString("base64url");
   private readonly pending = new Map<string, Pending>();
+  private readonly unlocks = new Map<string, PendingUnlock>();
   private port = 0;
   private readonly publicOrigin: string | null;
   private readonly publicHost: string | null;
@@ -193,6 +211,8 @@ export class WebChannel implements ApprovalChannel {
   async stop(): Promise<void> {
     for (const p of this.pending.values()) p.resolve({ approved: false, via: this.name, note: "server shutting down" });
     this.pending.clear();
+    for (const u of this.unlocks.values()) u.finish(new Error("server shutting down"));
+    this.unlocks.clear();
     await new Promise<void>((r) => (this.server ? this.server.close(() => r()) : r()));
     this.server = null;
     this.starting = null;
@@ -225,6 +245,46 @@ export class WebChannel implements ApprovalChannel {
   }
 
   /** Returns the session id if the request carries a valid, unexpired session. */
+  /**
+   * Shows a master-password form on the page and resolves once `tryPassword` accepted one.
+   * The password goes from the page straight to `tryPassword` and is never stored or logged.
+   * Rejects on cancel, timeout, or too many wrong passwords.
+   */
+  async requestUnlock(
+    info: UnlockInfo,
+    opts: { timeoutMs: number; maxAttempts: number; openBrowser?: boolean },
+    tryPassword: (password: string) => Promise<boolean>,
+  ): Promise<void> {
+    // Skip the await when already running so the request is registered synchronously.
+    if (!this.server) await this.start();
+    this.opts.log?.(`vault unlock needed; open ${this.url}`);
+    if (opts.openBrowser ?? this.opts.openBrowser) openUrl(this.url);
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => finish(new Error("unlock timed out")), opts.timeoutMs);
+      const finish = (err?: Error) => {
+        clearTimeout(timer);
+        if (!this.unlocks.delete(info.id)) return;
+        if (err) reject(err);
+        else resolve();
+      };
+      this.unlocks.set(info.id, { info, tryPassword, attemptsLeft: opts.maxAttempts, busy: false, finish });
+    });
+  }
+
+  /** Opens the page in the user's default browser. */
+  openInBrowser() {
+    openUrl(this.url);
+  }
+
+  /** Ends a pending unlock request with an error (e.g. the user declined it elsewhere). */
+  cancelUnlock(id: string, reason: string) {
+    this.unlocks.get(id)?.finish(new Error(reason));
+  }
+
+  pendingUnlockIds(): string[] {
+    return [...this.unlocks.keys()];
+  }
+
   private session(req: IncomingMessage): string | null {
     if (!this.isPublic) {
       const t = getCookie(req, "bwmcp");
@@ -350,8 +410,45 @@ export class WebChannel implements ApprovalChannel {
     }
 
     if (req.method === "GET" && url.pathname === "/api/pending") {
-      json(200, [...this.pending.values()].map((p) => p.req));
+      json(200, [
+        ...[...this.unlocks.values()].map((u) => ({ kind: "unlock", ...u.info, attemptsLeft: u.attemptsLeft })),
+        ...[...this.pending.values()].map((p) => ({ kind: "approval", ...p.req })),
+      ]);
       return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/unlock") {
+      const parsed = await readJson(req);
+      const u = parsed && typeof parsed.id === "string" ? this.unlocks.get(parsed.id) : undefined;
+      if (!u) return json(404, { error: "no such unlock request" });
+      if (parsed!.cancel === true) {
+        u.finish(new Error("unlock was denied by the user"));
+        return json(200, { ok: true });
+      }
+      if (u.busy) return json(409, { error: "an unlock attempt is already running" });
+      const password = parsed!.password;
+      parsed!.password = undefined;
+      if (typeof password !== "string" || !password) return json(400, { error: "enter the master password" });
+      u.busy = true;
+      let ok = false;
+      try {
+        ok = await u.tryPassword(password);
+      } catch (e) {
+        u.finish(new Error(`unlock failed: ${(e as Error).message}`));
+        return json(500, { error: "unlock failed; see the server log" });
+      } finally {
+        u.busy = false;
+      }
+      if (ok) {
+        u.finish();
+        return json(200, { ok: true });
+      }
+      u.attemptsLeft--;
+      if (u.attemptsLeft <= 0) {
+        u.finish(new Error("too many wrong master passwords"));
+        return json(403, { error: "too many wrong master passwords; unlock refused" });
+      }
+      return json(403, { error: `wrong master password (${u.attemptsLeft} attempt${u.attemptsLeft === 1 ? "" : "s"} left)` });
     }
 
     if (req.method === "POST" && url.pathname === "/api/approve/options" && this.isPublic) {
@@ -635,6 +732,34 @@ async function decide(req, approve, pinInput, errEl, grantMinutes) {
     refresh();
   } catch (e) { errEl.textContent = e.message || String(e); }
 }
+function unlockCard(req) {
+  const c = el("div", null, "card");
+  c.append(el("h2", "Unlock vault"));
+  c.append(el("p", "The vault is locked because " + req.lockedBecause + "."));
+  if (req.tool) c.append(el("p", "Triggered by the agent calling " + req.tool + ".", "muted"));
+  if (req.agentReason) { c.append(el("p", "Agent's reason (written by the agent, may be inaccurate):", "muted")); c.append(el("div", req.agentReason, "reason")); }
+  c.append(el("p", "Your master password goes only to the vault on this server. It is not stored or shown to the agent. Unlocking gives the agent nothing by itself: your scopes still decide what it gets.", "muted"));
+  const pw = el("input"); pw.type = "password"; pw.placeholder = "Master password"; pw.autocomplete = "off";
+  const err = el("p", "", "err");
+  const go = el("button", "Unlock", "approve");
+  const no = el("button", "Keep locked", "deny");
+  async function send(body) {
+    err.textContent = ""; go.disabled = true;
+    try {
+      const r = await post("/api/unlock", body);
+      if (!r.ok) throw new Error(await errText(r));
+      delete list.dataset.ids;
+      refresh();
+    } catch (e) { err.textContent = e.message || String(e); }
+    finally { go.disabled = false; pw.value = ""; }
+  }
+  go.onclick = () => send({ id: req.id, password: pw.value });
+  pw.onkeydown = (e) => { if (e.key === "Enter") go.click(); };
+  no.onclick = () => send({ id: req.id, cancel: true });
+  const row = el("div"); row.append(pw, go, no);
+  c.append(row, err, el("p", "Request " + req.id + " · " + new Date(req.createdAt).toLocaleTimeString(), "muted"));
+  return c;
+}
 async function refresh() {
   if (!state.signedIn) { list.replaceChildren(); intro.classList.add("hidden"); return; }
   intro.classList.remove("hidden");
@@ -648,6 +773,7 @@ async function refresh() {
   list.replaceChildren();
   if (!items.length) list.append(el("p", "No pending requests.", "muted"));
   for (const req of items) {
+    if (req.kind === "unlock") { list.append(unlockCard(req)); continue; }
     const c = el("div", null, "card");
     c.append(el("h2", req.action));
     const ul = el("ul");

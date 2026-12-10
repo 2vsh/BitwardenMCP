@@ -1,7 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { Broker, DeniedError } from "./broker.js";
-import { SECRET_FIELDS } from "./vault/types.js";
+import { callContext } from "./context.js";
+import { redact } from "./redact.js";
+import type { VaultSession } from "./vault/session.js";
+import { SECRET_FIELDS, VaultLockedError } from "./vault/types.js";
 
 const reason = z
   .string()
@@ -13,16 +16,45 @@ function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
 }
 
-async function run(fn: () => Promise<unknown>) {
+async function run(tool: string, agentReason: string | undefined, fn: () => Promise<unknown>) {
   try {
-    return ok(await fn());
+    return ok(await callContext.run({ tool, agentReason }, fn));
   } catch (e) {
-    const msg = e instanceof DeniedError ? `${e.message} (request ${e.requestId})` : `error: ${(e as Error).message}`;
-    return { isError: true, content: [{ type: "text" as const, text: msg }] };
+    const msg =
+      e instanceof DeniedError
+        ? `${e.message} (request ${e.requestId})`
+        : e instanceof VaultLockedError
+          ? `vault locked: ${e.message}`
+          : `error: ${(e as Error).message}`;
+    return { isError: true, content: [{ type: "text" as const, text: redact(msg) }] };
   }
 }
 
-export function registerTools(server: McpServer, broker: Broker) {
+export function registerTools(server: McpServer, broker: Broker, session?: VaultSession) {
+  if (session) {
+    server.registerTool(
+      "vault_status",
+      {
+        title: "Vault lock status",
+        description: "Whether the vault is unlocked. You don't need to unlock it yourself: any request that needs the vault triggers an unlock (which may ask the user).",
+        annotations: { readOnlyHint: true, openWorldHint: false },
+      },
+      async () => ok(session.status()),
+    );
+    server.registerTool(
+      "lock_vault",
+      {
+        title: "Lock the vault",
+        description: "Lock the vault now, e.g. when you're done with a task that needed credentials. The next request will need to unlock it again.",
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async () => run("lock_vault", undefined, async () => {
+        await session.lock("the agent locked it");
+        return session.status();
+      }),
+    );
+  }
+
   server.registerTool(
     "list_scopes",
     {
@@ -45,7 +77,7 @@ export function registerTools(server: McpServer, broker: Broker) {
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async (args) => run(() => broker.search(args)),
+    async (args) => run("search_logins", undefined, () => broker.search(args)),
   );
 
   server.registerTool(
@@ -61,7 +93,7 @@ export function registerTools(server: McpServer, broker: Broker) {
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async (args) => run(() => broker.requestCredentials(args)),
+    async (args) => run("request_credentials", args.reason, () => broker.requestCredentials(args)),
   );
 
   server.registerTool(
@@ -72,7 +104,7 @@ export function registerTools(server: McpServer, broker: Broker) {
       inputSchema: { item_id: z.string().describe("Item id from search_logins"), reason },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async (args) => run(() => broker.getTotp(args)),
+    async (args) => run("get_totp", args.reason, () => broker.getTotp(args)),
   );
 
   const loginFields = {
@@ -93,7 +125,7 @@ export function registerTools(server: McpServer, broker: Broker) {
       inputSchema: { ...loginFields, reason },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     },
-    async (args) => run(() => broker.createLogin(args)),
+    async (args) => run("create_login", args.reason, () => broker.createLogin(args)),
   );
 
   server.registerTool(
@@ -108,7 +140,7 @@ export function registerTools(server: McpServer, broker: Broker) {
       },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     },
-    async (args) => run(() => broker.updateLogin(args)),
+    async (args) => run("update_login", args.reason, () => broker.updateLogin(args)),
   );
 
   server.registerTool(
@@ -119,6 +151,6 @@ export function registerTools(server: McpServer, broker: Broker) {
       inputSchema: { item_id: z.string(), reason },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     },
-    async (args) => run(() => broker.deleteLogin(args)),
+    async (args) => run("delete_login", args.reason, () => broker.deleteLogin(args)),
   );
 }

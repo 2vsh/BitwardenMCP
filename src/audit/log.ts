@@ -5,7 +5,7 @@ import { dirname } from "node:path";
 export interface AuditEvent {
   request_id: string;
   tool: string;
-  event: "requested" | "decided" | "approved" | "denied" | "released" | "error";
+  event: "requested" | "decided" | "approved" | "denied" | "released" | "error" | "unlocked" | "locked" | "unlock_failed";
   items?: { id: string; name: string; scope?: string }[];
   fields?: string[];
   outcome?: string;

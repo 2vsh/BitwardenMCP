@@ -1,0 +1,32 @@
+# Example systemd unit for a headless server (e.g. a VPS).
+# The master password is stored as an encrypted systemd credential, decrypted only into
+# this service's private $CREDENTIALS_DIRECTORY, and read only when the vault needs unlocking.
+#
+#   sudo useradd --system --create-home --home-dir /var/lib/bitwarden-mcp bwmcp
+#   sudo -u bwmcp bw login --apikey          # once; or `bw login` with your email
+#   printf '%s' 'your master password' | sudo systemd-creds encrypt --name=bw-master - /etc/credstore.encrypted/bw-master
+#   # in policy.yaml:  vault: { unlock: password_file, password_file: credential:bw-master }
+#
+[Unit]
+Description=Bitwarden MCP server
+After=network-online.target
+
+[Service]
+User=bwmcp
+ExecStart=/usr/bin/node /opt/BitwardenMCP/dist/index.js --policy /etc/bitwarden-mcp/policy.yaml
+LoadCredentialEncrypted=bw-master:/etc/credstore.encrypted/bw-master
+Environment=BITWARDENCLI_APPDATA_DIR=/var/lib/bitwarden-mcp/bw
+# Hardening: no core dumps (they could contain the session key), no privilege gain, read-only system.
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/bitwarden-mcp
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

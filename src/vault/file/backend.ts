@@ -35,6 +35,10 @@ export class FileVaultBackend implements VaultBackend, Lockable {
     this.fs = new FileVaultStore(dir);
   }
 
+  get setupHint(): string {
+    return `there is no file vault at ${this.dir} yet; the owner must create one with \`bitwarden-mcp vault init\``;
+  }
+
   async setupState(): Promise<"ready" | "needs_setup"> {
     return this.fs.exists() ? "ready" : "needs_setup";
   }

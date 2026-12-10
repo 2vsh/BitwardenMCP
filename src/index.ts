@@ -14,16 +14,24 @@ import { WebChannel } from "./approval/web.js";
 import { Broker } from "./broker.js";
 import { expandHome, loadPolicy } from "./config.js";
 import { registerTools } from "./server.js";
-import { BwCliBackend } from "./vault/bwCli.js";
+import { randomUUID } from "node:crypto";
+import { redact } from "./redact.js";
+import { makeUnlocker, readPasswordFileStrict } from "./unlock.js";
 import { createVault } from "./vault/factory.js";
-import { FileVaultBackend } from "./vault/file/backend.js";
+import { LockingVault } from "./vault/locking.js";
+import { VaultSession } from "./vault/session.js";
 import type { VaultBackend } from "./vault/types.js";
 import { TerminalPrompter } from "./cli/prompt.js";
 import { runVaultCli } from "./cli/vault.js";
 import type { Policy } from "./config.js";
 
 const VERSION = "0.1.0";
-const log = (msg: string) => process.stderr.write(`[bitwarden-mcp] ${msg}\n`);
+const log = (msg: string) => process.stderr.write(`[bitwarden-mcp] ${redact(msg)}\n`);
+
+// Take the session key (if any) out of our environment right away, so no child process
+// we spawn (browser opener, etc.) inherits it. The vault session holds it from here on.
+const envSessionKey = process.env.BW_SESSION;
+delete process.env.BW_SESSION;
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(name);
@@ -65,26 +73,29 @@ async function main() {
   warnings.forEach((w) => log(`warning: ${w}`));
 
   const demo = process.argv.includes("--demo");
-  const vault: VaultBackend = await createVault(policy, { demo, log });
+  const v = policy.vault;
+  const built = createVault(policy, { demo, log });
 
   const grants = new GrantStore();
   const push = buildPushChannels(policy, grants);
 
   if (cmd === "check") {
-    if (vault instanceof BwCliBackend) log(`bw status: ${await vault.status()}`);
-    if (vault instanceof FileVaultBackend) log(`file vault: ${vault.dir} (${(await vault.setupState()) === "ready" ? (vault.isUnlocked() ? "unlocked" : "locked") : "not created yet"})`);
+    if (built.bw) log(`bw status: ${await built.bw.status(envSessionKey)}`);
+    if (built.file) log(`file vault: ${built.file.dir} (${(await built.file.setupState()) === "ready" ? "ready" : "not created yet"})`);
+    if (built.lockable && v.unlock === "password_file") {
+      readPasswordFileStrict(v.password_file!);
+      log(`password file OK (${v.password_file})`);
+    }
     log(
       `policy OK: ${policy.scopes.length} scope(s); approval channels: ${policy.approval.channels.join(" → ")}` +
         (policy.approval.push.length ? `; phone push: ${policy.approval.push.join(", ")}` : ""),
     );
+    if (built.lockable)
+      log(
+        `vault: ${v.backend}, unlock=${v.unlock}${v.unlock === "password_file" ? ` (approval: ${v.unlock_approval})` : ""}, ` +
+          `idle lock ${v.idle_lock_minutes ? `${v.idle_lock_minutes} min` : "off (only on restart)"}, max unlock ${v.max_unlocked_minutes ? `${v.max_unlocked_minutes} min` : "none"}`,
+      );
     return;
-  }
-
-  if (vault instanceof BwCliBackend) {
-    const status = await vault.status().catch((e: Error) => `error (${e.message})`);
-    if (status !== "unlocked") log(`warning: Bitwarden CLI status is "${status}". Unlock it and pass BW_SESSION, or requests will fail.`);
-  } else if (demo) {
-    log("running in --demo mode with a fake vault");
   }
 
   const mcp = new McpServer({ name: "bitwarden-mcp", version: VERSION }, { capabilities: { tools: {} } });
@@ -108,22 +119,58 @@ async function main() {
   });
   // In public mode the page is your way in from your phone, so it's always up (and prints the enrollment link if needed).
   if (webCfg.public_url) await web.start();
-  const channels: ApprovalChannel[] = policy.approval.channels.map((c) =>
-    c === "elicitation" ? new ElicitationChannel(mcp.server) : c === "web" ? web : push[c]!,
-  );
+  const elicitation = new ElicitationChannel(mcp.server);
+  const channels: ApprovalChannel[] = policy.approval.channels.map((c) => (c === "elicitation" ? elicitation : c === "web" ? web : push[c]!));
   const alsoNotify = policy.approval.push.map((c) => push[c]!);
   const router = new ApprovalRouter(channels, policy.approval.timeout_seconds * 1000, alsoNotify);
   const audit = new AuditLog(expandHome(policy.audit.path));
+
+  let vault: VaultBackend = built.backend;
+  let session: VaultSession | undefined;
+  if (!built.lockable) {
+    log("running in --demo mode with a fake vault");
+  } else {
+    const lockable = built.lockable;
+    session = new VaultSession(lockable, {
+      idleLockMs: v.idle_lock_minutes * 60_000,
+      maxUnlockedMs: v.max_unlocked_minutes * 60_000,
+      retryCooldownMs: v.retry_cooldown_seconds * 1000,
+      log,
+      onEvent: (e) => audit.write({ request_id: randomUUID(), tool: "vault", event: e.event, detail: e.detail }),
+    });
+    session.setUnlocker(
+      makeUnlocker({
+        mode: v.unlock,
+        passwordFile: v.password_file,
+        approval: v.unlock_approval,
+        router,
+        web,
+        elicitation: policy.approval.channels.includes("elicitation") ? elicitation : undefined,
+        timeoutMs: v.unlock_timeout_seconds * 1000,
+        maxAttempts: v.max_password_attempts,
+        openBrowser: webCfg.open_browser,
+        log,
+      }),
+    );
+    vault = new LockingVault(built.backend, session);
+    if (envSessionKey && built.bw) {
+      if (await built.bw.adopt(envSessionKey)) session.markUnlocked("BW_SESSION from the environment");
+      else log("warning: BW_SESSION was set but the CLI doesn't accept it; the vault will be unlocked on first use instead");
+    }
+    if ((await lockable.setupState?.()) === "needs_setup") log(`warning: ${lockable.setupHint ?? "the vault is not set up yet"}`);
+    else if (!session.isUnlocked()) log(`vault is locked; it will be unlocked on first use (${v.unlock === "prompt" ? "you'll be asked for the master password" : "from the password file"})`);
+  }
+
   const broker = new Broker(policy, vault, router, audit, undefined, grants);
   push.telegram?.start();
-  registerTools(mcp, broker);
+  registerTools(mcp, broker, session);
 
   await mcp.connect(new StdioServerTransport());
   log(`ready (policy: ${expandHome(policyPath)}, audit: ${expandHome(policy.audit.path)})`);
 
   const shutdown = async () => {
+    await session?.close();
     await Promise.race([Promise.all([web.stop(), push.telegram?.stop()]), new Promise((r) => setTimeout(r, 2000))]);
-    if (vault instanceof FileVaultBackend) await vault.lock();
     process.exit(0);
   };
   process.on("SIGINT", shutdown);

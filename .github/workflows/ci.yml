@@ -15,3 +15,30 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+
+  integration:
+    # Real Bitwarden CLI against a throwaway Vaultwarden server (see test/integration/README.md).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm install -g @bitwarden/cli@2026.11.1
+      - name: Start Vaultwarden with a throwaway TLS cert
+        run: |
+          mkdir -p /tmp/vwtls && cd /tmp/vwtls
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 2 \
+            -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+          chmod 644 key.pem
+          docker run -d --name vw -p 8089:8089 -v /tmp/vwtls:/tls:ro -e ROCKET_PORT=8089 \
+            -e 'ROCKET_TLS={certs="/tls/cert.pem",key="/tls/key.pem"}' \
+            -e SIGNUPS_ALLOWED=true -e I_REALLY_WANT_VOLATILE_STORAGE=true vaultwarden/server:1.37.5
+          for i in $(seq 1 60); do curl -sf --cacert cert.pem https://127.0.0.1:8089/alive && exit 0; sleep 1; done
+          docker logs vw; exit 1
+      - run: npm run test:integration
+        env:
+          BWMCP_IT_SERVER: https://127.0.0.1:8089
+          NODE_EXTRA_CA_CERTS: /tmp/vwtls/cert.pem
