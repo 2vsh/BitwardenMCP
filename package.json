@@ -20,6 +20,7 @@
   "homepage": "https://github.com/2vsh/BitwardenMCP#readme",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@noble/hashes": "^2.5.0",
     "@simplewebauthn/server": "^14.2.0",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
