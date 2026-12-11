@@ -178,6 +178,8 @@ describe("remote mode (Streamable HTTP + OAuth 2.1)", () => {
     expect(html).toContain("dev-only");
     expect(r.headers.get("content-security-policy")).toMatch(/default-src 'none'.*frame-ancestors 'none'/);
     expect(r.headers.get("x-frame-options")).toBe("DENY");
+    // Otherwise Chromium/Brave send "Origin: null" on the consent POST and it is refused.
+    expect(r.headers.get("referrer-policy")).toBe("same-origin");
   });
 
   it("escapes a hostile client name on the consent page", async () => {
@@ -220,6 +222,21 @@ describe("remote mode (Streamable HTTP + OAuth 2.1)", () => {
       body: new URLSearchParams({ pending: "x", passphrase: PASS, identity: "full", decision: "approve" }),
     });
     expect(r.status).toBe(403);
+  });
+
+  it("accepts a consent post with Origin: null only when the browser marks it same-origin", async () => {
+    const { body: client } = await register();
+    const { pending } = await startAuthorize(client.client_id, pkce().challenge);
+    const post = (headers: Record<string, string>) =>
+      fetch(`${base}/oauth/consent`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "null", ...headers },
+        body: new URLSearchParams({ pending: pending!, passphrase: PASS, identity: "full", decision: "approve" }),
+      });
+    expect((await post({ "sec-fetch-site": "cross-site" })).status).toBe(403);
+    expect((await post({})).status).toBe(403);
+    expect((await post({ "sec-fetch-site": "same-origin" })).status).toBe(302);
   });
 
   it("enforces PKCE and burns the code after a wrong verifier", async () => {
