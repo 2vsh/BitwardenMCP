@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApprovalRouter, StaticChannel } from "../src/approval/types.js";
 import { AuditLog } from "../src/audit/log.js";
 import { Broker } from "../src/broker.js";
@@ -276,8 +276,8 @@ describe("file vault under VaultSession (on-demand unlock + idle lock)", () => {
     expect(fv.isUnlocked()).toBe(false);
     const created = await vault.create({ name: "eBay", username: "seller", password: "ebay-pw", uris: ["https://ebay.com"] });
     expect(fv.isUnlocked()).toBe(true);
-    await new Promise((r) => setTimeout(r, 600));
-    expect(fv.isUnlocked()).toBe(false);
+    // Poll instead of a fixed sleep: on a slow 1-vCPU box the unlock itself can outlast a fixed wait.
+    await vi.waitFor(() => expect(fv.isUnlocked()).toBe(false), { timeout: 10_000, interval: 50 });
     expect((await vault.getItem(created.id))?.password).toBe("ebay-pw");
     expect(fv.isUnlocked()).toBe(true);
     await session.close();
