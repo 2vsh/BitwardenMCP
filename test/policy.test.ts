@@ -34,6 +34,14 @@ describe("domain matching", () => {
     ["github.com", "evilgithub.com", false],
     ["*.vercel.app", "x.vercel.app", true],
     ["*.vercel.app", "vercel.app", false],
+    ["bank.com", "bank.com.", true],
+    ["bank.com.", "www.bank.com", true],
+    ["BANK.com", "Bank.COM", true],
+    ["bücher.de", "xn--bcher-kva.de", true],
+    ["*.bücher.de", "shop.xn--bcher-kva.de", true],
+    ["bank.com:8443", "bank.com", true],
+    ["https://bank.com/login", "bank.com", true],
+    ["*.", "anything.com", false],
   ])("%s vs %s", (p, h, want) => expect(domainMatches(p, h)).toBe(want));
 });
 
