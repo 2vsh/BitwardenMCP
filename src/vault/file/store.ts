@@ -242,7 +242,13 @@ export class UnlockedStore {
       writeAtomic(join(staging, "vault.json"), JSON.stringify(header, null, 2) + "\n");
       if (process.platform !== "win32") chmodSync(staging, 0o700);
       renameSync(this.dir, old);
-      renameSync(staging, this.dir);
+      try {
+        renameSync(staging, this.dir);
+      } catch (e) {
+        // Put the old vault back rather than leave nothing at the configured path.
+        renameSync(old, this.dir);
+        throw e;
+      }
     } catch (e) {
       newKey.fill(0);
       rmSync(staging, { recursive: true, force: true });

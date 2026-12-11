@@ -121,12 +121,12 @@ export class BwCliBackend implements VaultBackend {
     this.timeoutMs = opts.timeoutMs ?? 30_000;
   }
 
-  private run(args: string[]): Promise<string> {
-    return runBw(args, { binary: this.binary, appDataDir: this.appDataDir, timeoutMs: this.timeoutMs, env: { BW_SESSION: this.session() } });
+  private run(args: string[], input?: string): Promise<string> {
+    return runBw(args, { binary: this.binary, appDataDir: this.appDataDir, timeoutMs: this.timeoutMs, env: { BW_SESSION: this.session() }, input });
   }
 
-  private async runJson<T>(args: string[]): Promise<T> {
-    const out = await this.run(args);
+  private async runJson<T>(args: string[], input?: string): Promise<T> {
+    const out = await this.run(args, input);
     try {
       return JSON.parse(out) as T;
     } catch {
@@ -240,7 +240,9 @@ export class BwCliBackend implements VaultBackend {
         uris: (n.uris ?? []).map((uri) => ({ uri, match: null })),
       },
     };
-    const created = await this.runJson<BwItem>(["create", "item", BwCliBackend.encode(item)]);
+    // The encoded item holds the password and TOTP seed: send it on stdin, never in argv,
+    // which any local user can read with `ps` or /proc/<pid>/cmdline.
+    const created = await this.runJson<BwItem>(["create", "item"], BwCliBackend.encode(item));
     return this.toSummary(created);
   }
 
@@ -259,7 +261,7 @@ export class BwCliBackend implements VaultBackend {
       folderId: patch.folderId !== undefined ? patch.folderId : item.folderId,
       login,
     };
-    const updated = await this.runJson<BwItem>(["edit", "item", id, BwCliBackend.encode(next)]);
+    const updated = await this.runJson<BwItem>(["edit", "item", id], BwCliBackend.encode(next));
     return this.toSummary(updated);
   }
 

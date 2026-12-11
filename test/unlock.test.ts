@@ -75,6 +75,8 @@ describe("password_file unlock", () => {
     try {
       expect(readPasswordFile("credential:pw")).toBe("from systemd");
       expect(() => readPasswordFile("credential:../etc/passwd")).toThrow(/invalid credential name/);
+      expect(() => readPasswordFile("credential:..")).toThrow(/invalid credential name/);
+      expect(() => readPasswordFile("credential:.")).toThrow(/invalid credential name/);
     } finally {
       delete process.env.CREDENTIALS_DIRECTORY;
     }

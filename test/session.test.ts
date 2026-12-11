@@ -134,6 +134,47 @@ describe("VaultSession", () => {
     expect(await session.use(async () => "ok")).toBe("ok");
   });
 
+  it("locks again if the password is accepted after the unlock attempt gave up (no untimed unlock)", async () => {
+    const { lock, session } = make({ idle: 15 * MIN, cooldown: 0 });
+    let late: Promise<boolean> | null = null;
+    session.setUnlocker(async (_ctx, tryPw) => {
+      // The page times out while `bw unlock` is still running; its result arrives afterwards.
+      late = new Promise((r) => setTimeout(r, 5_000)).then(() => tryPw("hunter22"));
+      throw new Error("unlock timed out");
+    });
+    await expect(session.use(async () => 1)).rejects.toThrow(/timed out/);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await late).toBe(false);
+    expect(lock.unlocked).toBe(false);
+    expect(session.status().state).toBe("locked");
+  });
+
+  it("locks again if the unlocker fails after the vault already unlocked", async () => {
+    const { lock, session } = make();
+    session.setUnlocker(async (_ctx, tryPw) => {
+      await tryPw("hunter22");
+      throw new Error("elicitation complete failed");
+    });
+    await expect(session.use(async () => 1)).rejects.toThrow(VaultLockedError);
+    expect(lock.unlocked).toBe(false);
+  });
+
+  it("does not unlock after close(), even if an unlock was in progress", async () => {
+    const { lock, session } = make();
+    let release!: () => void;
+    session.setUnlocker(async (_ctx, tryPw) => {
+      await new Promise<void>((r) => (release = r));
+      await tryPw("hunter22");
+    });
+    const p = session.use(async () => 1);
+    await vi.advanceTimersByTimeAsync(0);
+    await session.close();
+    release();
+    await expect(p).rejects.toThrow(/shutting down/);
+    expect(lock.unlocked).toBe(false);
+    await expect(session.use(async () => 1)).rejects.toThrow(/shutting down/);
+  });
+
   it("re-unlocks once if the backend reports itself locked mid-call", async () => {
     const { lock, session } = make();
     let n = 0;
