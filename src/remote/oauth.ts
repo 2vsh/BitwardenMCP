@@ -290,6 +290,9 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       `default-src 'none'; style-src 'nonce-${nonce}'; form-action 'self' ${redirectOrigin}; frame-ancestors 'none'; base-uri 'none'`,
     );
     res.setHeader("X-Frame-Options", "DENY");
+    // With the site-wide "no-referrer", Chromium-based browsers send "Origin: null" on the consent form POST,
+    // which the same-origin check refuses. "same-origin" sends the real Origin to us and nothing to the client.
+    res.setHeader("Referrer-Policy", "same-origin");
     res.status(error ? 400 : 200).type("html").send(
       renderConsentPage({
         nonce,

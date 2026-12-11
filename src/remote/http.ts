@@ -141,8 +141,11 @@ export function createRemoteApp(opts: RemoteServerOptions) {
 
   app.post("/oauth/consent", express.urlencoded({ extended: false, limit: "8kb" }), (req, res, next) => {
     // Same-origin form posts only (no Origin header is fine: some browsers omit it on same-origin navigations).
+    // "Origin: null" is what Chromium sends for a form POST from a page with Referrer-Policy: no-referrer; accept it
+    // only when the browser itself vouches that the request is same-origin (Sec-Fetch-Site can't be set by a page).
     const origin = req.headers.origin;
-    if (origin && origin !== issuer.origin) {
+    const sameOriginNull = origin === "null" && req.headers["sec-fetch-site"] === "same-origin";
+    if (origin && origin !== issuer.origin && !sameOriginNull) {
       res.status(403).send("cross-origin request refused");
       return;
     }
