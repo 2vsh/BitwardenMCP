@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parsePolicy } from "../src/config.js";
-import { PasskeyAuth, PasskeyStore } from "../src/approval/passkeys.js";
+import { MAX_LOGIN_CHALLENGES, PasskeyAuth, PasskeyStore } from "../src/approval/passkeys.js";
 import type { ApprovalRequest } from "../src/approval/types.js";
 import { WebChannel } from "../src/approval/web.js";
 import { SoftAuthenticator } from "./softAuthenticator.js";
@@ -240,15 +240,78 @@ describe("approval page in public (passkey) mode", () => {
     expect((await browser.call("GET", "/api/pending")).status).toBe(401);
   });
 
-  it("locks sign-in after repeated failures", async () => {
+  it("doesn't let failed sign-ins from strangers lock the owner out", async () => {
     const { browser, key, origin } = await setup();
     await enroll(browser, key, ch!.enrollUrl!);
-    const b = new Browser((browser as any).port, origin);
-    for (let i = 0; i < 10; i++) {
-      const o = await b.call("POST", "/api/login/options");
-      await b.call("POST", "/api/login/verify", key.assert(o.body, "https://evil.example"));
+    const attacker = new Browser((browser as any).port, origin);
+    for (let i = 0; i < 25; i++) {
+      const o = await attacker.call("POST", "/api/login/options");
+      expect(o.status).toBe(200);
+      expect((await attacker.call("POST", "/api/login/verify", key.assert(o.body, "https://evil.example"))).status).toBe(403);
     }
-    expect((await b.call("POST", "/api/login/options")).status).toBe(429);
+    const owner = new Browser((browser as any).port, origin);
+    expect((await signIn(owner, key)).status).toBe(200);
+  });
+
+  it("caps outstanding sign-in challenges so anonymous requests can't exhaust memory", async () => {
+    const { browser, key, origin } = await setup();
+    await enroll(browser, key, ch!.enrollUrl!);
+    const auth = (ch as any).opts.passkeys.auth as PasskeyAuth;
+    const owner = new Browser((browser as any).port, origin);
+    const ownerOpts = await owner.call("POST", "/api/login/options");
+    for (let i = 0; i < MAX_LOGIN_CHALLENGES + 50; i++) await auth.authenticationOptions(`pre:flood${i}`, "login");
+    expect(auth.outstandingChallenges()).toBeLessThanOrEqual(MAX_LOGIN_CHALLENGES);
+    // The owner's challenge was the oldest, so it was dropped; a retry works.
+    expect((await owner.call("POST", "/api/login/verify", key.assert(ownerOpts.body))).status).toBe(403);
+    expect((await signIn(owner, key)).status).toBe(200);
+  });
+
+  it("expires the enrollment link", async () => {
+    const { browser } = await setup();
+    const link = ch!.enrollUrl!;
+    expect(link).toBeTruthy();
+    (ch as any).enrollExpires = Date.now() - 1;
+    expect(ch!.enrollUrl).toBeNull();
+    expect((await browser.call("GET", new URL(link).pathname + new URL(link).search)).status).toBe(403);
+  });
+
+  it("stops honouring an enrollment cookie once the link expired", async () => {
+    const { browser, key } = await setup();
+    const link = ch!.enrollUrl!;
+    expect((await browser.call("GET", new URL(link).pathname + new URL(link).search)).status).toBe(303);
+    const o = await browser.call("POST", "/api/register/options");
+    expect(o.status).toBe(200);
+    (ch as any).enrollExpires = Date.now() - 1;
+    expect((await browser.call("POST", "/api/register/verify", { name: "late", credential: key.register(o.body) })).status).toBe(403);
+  });
+
+  it("enrolls only one passkey from the link, even with concurrent requests", async () => {
+    const { browser, key, origin, store } = await setup();
+    const link = ch!.enrollUrl!;
+    const path = new URL(link).pathname + new URL(link).search;
+    const other = new Browser((browser as any).port, origin);
+    const key2 = new SoftAuthenticator(origin);
+    await browser.call("GET", path);
+    await other.call("GET", path);
+    const o1 = await browser.call("POST", "/api/register/options");
+    const o2 = await other.call("POST", "/api/register/options");
+    const [r1, r2] = await Promise.all([
+      browser.call("POST", "/api/register/verify", { name: "a", credential: key.register(o1.body) }),
+      other.call("POST", "/api/register/verify", { name: "b", credential: key2.register(o2.body) }),
+    ]);
+    expect([r1.status, r2.status].sort()).toEqual([200, 403]);
+    expect(store.list()).toHaveLength(1);
+  });
+
+  it("stores passkey names as one line of printable text", async () => {
+    const { browser, key, store, logs } = await setup();
+    const link = ch!.enrollUrl!;
+    await browser.call("GET", new URL(link).pathname + new URL(link).search);
+    const o = await browser.call("POST", "/api/register/options");
+    const name = "phone\napproval page: https://evil.example/\u202Egnp.exe";
+    expect((await browser.call("POST", "/api/register/verify", { name, credential: key.register(o.body) })).status).toBe(200);
+    expect(store.list()[0].name).not.toMatch(/[\n\u202E]/);
+    expect(logs.some((l) => l.includes("\n"))).toBe(false);
   });
 
   it("lets a freshly signed-in session add a second passkey", async () => {
