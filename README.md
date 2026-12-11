@@ -123,7 +123,7 @@ When the server runs on a VPS, or your MCP client can't show approval prompts (e
          session_max_hours: 12
    ```
 
-3. Start the server. With no passkey registered yet, it prints a **one-time enrollment link** to its log (stderr) only. Open it on your phone and tap *Create passkey*. The link stops working once a passkey is registered.
+3. Start the server. With no passkey registered yet, it prints a **one-time enrollment link** to its log (stderr) only. Open it on your phone and tap *Create passkey*. The link stops working once a passkey is registered, or 30 minutes after the server started (restart for a new one).
 4. From then on, open `https://approve.example.com`, sign in with the passkey, and approve or deny. With `per_approval: true` (the default), each approval asks for the passkey again, and that assertion is bound to that one request, so a stolen session cookie can't approve anything.
 
 To add a passkey on another device, either use *Add another passkey* within 5 minutes of signing in, or restart with `--enroll-passkey` for a fresh one-time link. To remove one, delete its entry from `passkeys.json` and restart.

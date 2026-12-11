@@ -98,6 +98,12 @@ interface ChallengeEntry {
 }
 
 const CHALLENGE_TTL_MS = 2 * 60_000;
+/**
+ * Sign-in challenges can be requested without being signed in, so cap how many are outstanding:
+ * otherwise anyone on the internet could grow this map until the server runs out of memory.
+ * When full, the oldest sign-in challenge is dropped (its ceremony fails and can simply be retried).
+ */
+export const MAX_LOGIN_CHALLENGES = 500;
 
 export interface PasskeyAuthOptions {
   /** Public origin of the approval page, e.g. https://approve.example.com */
@@ -129,8 +135,27 @@ export class PasskeyAuth {
 
   private remember(challenge: string, entry: Omit<ChallengeEntry, "expires">) {
     const now = Date.now();
-    for (const [k, v] of this.challenges) if (v.expires < now) this.challenges.delete(k);
+    let logins = 0;
+    for (const [k, v] of this.challenges) {
+      if (v.expires < now) this.challenges.delete(k);
+      else if (v.purpose === "login") logins++;
+    }
+    if (entry.purpose === "login") {
+      // Map iteration is insertion order, so the first login entries are the oldest.
+      for (const [k, v] of this.challenges) {
+        if (logins < MAX_LOGIN_CHALLENGES) break;
+        if (v.purpose === "login") {
+          this.challenges.delete(k);
+          logins--;
+        }
+      }
+    }
     this.challenges.set(challenge, { ...entry, expires: now + CHALLENGE_TTL_MS });
+  }
+
+  /** Test hook: number of outstanding challenges. */
+  outstandingChallenges(): number {
+    return this.challenges.size;
   }
 
   /** Looks up and consumes the challenge embedded in a response's clientDataJSON. */
@@ -183,7 +208,8 @@ export class PasskeyAuth {
       publicKey: Buffer.from(credential.publicKey).toString("base64url"),
       counter: credential.counter,
       transports: credential.transports,
-      name: name.slice(0, 64) || "passkey",
+      // Shown on the page and written to the log: keep it to one short line of printable text.
+      name: name.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ").trim().slice(0, 64) || "passkey",
       createdAt: new Date().toISOString(),
     };
     this.store.add(stored);

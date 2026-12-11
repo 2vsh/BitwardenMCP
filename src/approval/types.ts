@@ -59,7 +59,9 @@ export class ApprovalRouter {
     private readonly alsoNotify: ApprovalChannel[] = [],
   ) {}
 
-  async request(req: ApprovalRequest): Promise<ApprovalResult> {
+  async request(original: ApprovalRequest): Promise<ApprovalResult> {
+    // Every channel shows the human the same cleaned-up text (see displaySafe).
+    const req = displaySafeRequest(original);
     const ac = new AbortController();
     const errors: string[] = [];
 
@@ -107,6 +109,38 @@ function sanitize(r: ApprovalResult, req: ApprovalRequest): ApprovalResult {
   const { grantMinutes, ...rest } = r;
   if (r.approved && req.grantOptions?.includes(grantMinutes)) return r;
   return rest;
+}
+
+/** Longest agent reason shown to the approver; the full text is still in the audit log. */
+export const MAX_REASON_CHARS = 500;
+const MAX_LABEL_CHARS = 200;
+
+/**
+ * Text the agent (or an item it created) controls, made safe to put in front of the approver:
+ * line breaks, control and invisible formatting characters (including bidi overrides that can make
+ * "evil.com" read as "moc.live") become single spaces, and long text is cut.
+ * Without this, an agent could end its reason with blank lines and a fake "Why approval is needed:" line,
+ * or push the real details off screen.
+ */
+export function displaySafe(text: string, max = MAX_LABEL_CHARS): string {
+  const t = String(text ?? "")
+    .replace(/[\s\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ")
+    .trim();
+  const chars = [...t];
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : t;
+}
+
+/** A copy of the request with every human-facing string passed through displaySafe. Ids are untouched. */
+export function displaySafeRequest(req: ApprovalRequest): ApprovalRequest {
+  return {
+    ...req,
+    action: displaySafe(req.action),
+    agentReason: displaySafe(req.agentReason, MAX_REASON_CHARS),
+    policyReasons: req.policyReasons.map((r) => displaySafe(r)),
+    items: req.items.map((i) => ({ ...i, name: displaySafe(i.name), scope: displaySafe(i.scope), domains: i.domains.map((d) => displaySafe(d)) })),
+    ...(req.fields ? { fields: req.fields.map((f) => displaySafe(f)) } : {}),
+    ...(req.changes ? { changes: Object.fromEntries(Object.entries(req.changes).map(([k, v]) => [displaySafe(k), displaySafe(v)])) } : {}),
+  };
 }
 
 /** Labels like "15 min" / "2 h" for grant buttons. */

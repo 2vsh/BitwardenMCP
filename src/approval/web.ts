@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import type { PasskeyAuth } from "./passkeys.js";
 import { verifyPin } from "./pin.js";
-import type { ApprovalChannel, ApprovalRequest, ApprovalResult } from "./types.js";
+import { displaySafe, MAX_REASON_CHARS, type ApprovalChannel, type ApprovalRequest, type ApprovalResult } from "./types.js";
 
 export interface WebPasskeyOptions {
   auth: PasskeyAuth;
@@ -61,8 +61,8 @@ export interface UnlockInfo {
 }
 
 const MAX_PIN_FAILURES = 5;
-const LOGIN_FAILURE_WINDOW_MS = 15 * 60_000;
-const MAX_LOGIN_FAILURES = 10;
+/** The one-time enrollment link stops working this long after it was printed. */
+export const ENROLL_LINK_TTL_MS = 30 * 60_000;
 /** A signed-in session can add another passkey only this soon after signing in. */
 const ADD_PASSKEY_FRESHNESS_MS = 5 * 60_000;
 
@@ -129,8 +129,10 @@ export class WebChannel implements ApprovalChannel {
   private readonly publicOrigin: string | null;
   private readonly publicHost: string | null;
   private readonly sessions = new Map<string, Session>();
-  private readonly loginFailures: number[] = [];
   private enrollToken: string | null = null;
+  private enrollExpires = 0;
+  /** Set while an enrollment through the one-time link is being verified, so the link can't enroll twice. */
+  private enrollInFlight = false;
 
   constructor(private readonly opts: WebChannelOptions) {
     if (opts.publicUrl) {
@@ -163,7 +165,13 @@ export class WebChannel implements ApprovalChannel {
 
   /** Public mode only: the one-time enrollment link, if enrollment is open. */
   get enrollUrl(): string | null {
-    return this.publicOrigin && this.enrollToken ? `${this.publicOrigin}/enroll?t=${this.enrollToken}` : null;
+    return this.publicOrigin && this.liveEnrollToken() ? `${this.publicOrigin}/enroll?t=${this.enrollToken}` : null;
+  }
+
+  /** The enrollment token while it is still usable (not used, not expired). */
+  private liveEnrollToken(): string | null {
+    if (this.enrollToken && Date.now() > this.enrollExpires) this.enrollToken = null;
+    return this.enrollToken;
   }
 
   async start(): Promise<void> {
@@ -199,9 +207,16 @@ export class WebChannel implements ApprovalChannel {
         if (this.isPublic) {
           const pk = this.opts.passkeys!;
           const count = pk.auth.store.list().length;
-          if (count === 0 || pk.enroll) this.enrollToken = randomBytes(32).toString("base64url");
+          if (count === 0 || pk.enroll) {
+            this.enrollToken = randomBytes(32).toString("base64url");
+            this.enrollExpires = Date.now() + ENROLL_LINK_TTL_MS;
+          }
           this.opts.log?.(`approval page: ${this.url} (listening on ${this.opts.host}:${this.port}, ${count} passkey(s) registered)`);
-          if (this.enrollUrl) this.opts.log?.(`one-time passkey enrollment link (keep private): ${this.enrollUrl}`);
+          if (this.enrollUrl) {
+            this.opts.log?.(
+              `one-time passkey enrollment link (keep private, expires in ${ENROLL_LINK_TTL_MS / 60_000} min): ${this.enrollUrl}`,
+            );
+          }
         } else {
           this.opts.log?.(`approval page: ${this.url}`);
         }
@@ -267,7 +282,13 @@ export class WebChannel implements ApprovalChannel {
         if (err) reject(err);
         else resolve();
       };
-      this.unlocks.set(info.id, { info, tryPassword, attemptsLeft: opts.maxAttempts, busy: false, finish });
+      const shown: UnlockInfo = {
+        ...info,
+        lockedBecause: displaySafe(info.lockedBecause),
+        ...(info.tool !== undefined ? { tool: displaySafe(info.tool) } : {}),
+        ...(info.agentReason !== undefined ? { agentReason: displaySafe(info.agentReason, MAX_REASON_CHARS) } : {}),
+      };
+      this.unlocks.set(info.id, { info: shown, tryPassword, attemptsLeft: opts.maxAttempts, busy: false, finish });
     });
   }
 
@@ -313,16 +334,11 @@ export class WebChannel implements ApprovalChannel {
   /** What the current browser may enroll as, if anything. */
   private enrollBinding(req: IncomingMessage, sid: string | null): string | null {
     const t = getCookie(req, ENROLL_COOKIE);
-    if (t && this.enrollToken && safeEqual(t, this.enrollToken)) return `enroll:${t}`;
+    const live = this.liveEnrollToken();
+    if (t && live && !this.enrollInFlight && safeEqual(t, live)) return `enroll:${t}`;
     const s = sid ? this.sessions.get(sid) : undefined;
     if (sid && s && Date.now() - s.createdAt <= ADD_PASSKEY_FRESHNESS_MS) return `session:${sid}`;
     return null;
-  }
-
-  private loginLocked(): boolean {
-    const cutoff = Date.now() - LOGIN_FAILURE_WINDOW_MS;
-    while (this.loginFailures.length && this.loginFailures[0] < cutoff) this.loginFailures.shift();
-    return this.loginFailures.length >= MAX_LOGIN_FAILURES;
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse) {
@@ -368,11 +384,13 @@ export class WebChannel implements ApprovalChannel {
 
     if (req.method === "GET" && url.pathname === "/enroll" && this.isPublic) {
       const t = url.searchParams.get("t") ?? "";
-      if (!this.enrollToken || !safeEqual(t, this.enrollToken)) {
+      const live = this.liveEnrollToken();
+      if (!live || !safeEqual(t, live)) {
         res.writeHead(403, security).end("This enrollment link is invalid or has already been used. Restart the server with --enroll-passkey for a new one.");
         return;
       }
-      res.writeHead(303, { ...security, Location: "/", "Set-Cookie": secureCookie(ENROLL_COOKIE, t, 30 * 60) }).end();
+      const maxAge = Math.max(1, Math.floor((this.enrollExpires - Date.now()) / 1000));
+      res.writeHead(303, { ...security, Location: "/", "Set-Cookie": secureCookie(ENROLL_COOKIE, t, maxAge) }).end();
       return;
     }
 
@@ -527,8 +545,9 @@ export class WebChannel implements ApprovalChannel {
       return true;
     }
 
+    // No lockout after failed sign-ins: a passkey assertion can't be guessed, so a lockout would only let
+    // anyone on the internet keep you out of your own approval page. PasskeyAuth caps open challenges.
     if (route === "POST /api/login/options") {
-      if (this.loginLocked()) return json(429, { error: "too many failed sign-ins; try again later" }), true;
       if (pk.auth.store.list().length === 0) return json(409, { error: "no passkey is registered yet; use the enrollment link from the server log" }), true;
       const pre = randomBytes(32).toString("base64url");
       json(200, await pk.auth.authenticationOptions(`pre:${pre}`, "login"), { "Set-Cookie": secureCookie(PRE_COOKIE, pre, 300) });
@@ -536,13 +555,11 @@ export class WebChannel implements ApprovalChannel {
     }
 
     if (route === "POST /api/login/verify") {
-      if (this.loginLocked()) return json(429, { error: "too many failed sign-ins; try again later" }), true;
       const pre = getCookie(req, PRE_COOKIE) ?? "";
       const body = await readJson(req);
       try {
         await pk.auth.verifyAuthentication(body as never, `pre:${pre}`, "login");
       } catch (e) {
-        this.loginFailures.push(Date.now());
         json(403, { error: `sign-in failed: ${(e as Error).message}` });
         return true;
       }
@@ -568,17 +585,22 @@ export class WebChannel implements ApprovalChannel {
     if (route === "POST /api/register/verify") {
       const binding = this.enrollBinding(req, this.session(req));
       if (!binding) return json(403, { error: "enrollment is not open for this browser" }), true;
-      const body = await readJson(req);
+      const viaLink = binding.startsWith("enroll:");
+      // Claim the one-time link before the first await, so two concurrent requests can't both enroll with it.
+      if (viaLink) this.enrollInFlight = true;
       try {
+        const body = await readJson(req);
         const name = typeof body?.name === "string" ? body.name : "passkey";
         const stored = await pk.auth.verifyRegistration(body?.credential as never, binding, name);
         this.opts.log?.(`passkey "${stored.name}" registered`);
       } catch (e) {
         json(400, { error: `registration failed: ${(e as Error).message}` });
         return true;
+      } finally {
+        if (viaLink) this.enrollInFlight = false;
       }
       const cookies = [secureCookie(ENROLL_COOKIE, "", 0)];
-      if (binding.startsWith("enroll:")) {
+      if (viaLink) {
         this.enrollToken = null; // single use
         cookies.push(secureCookie(SESSION_COOKIE, this.newSession()));
       }
