@@ -6,11 +6,30 @@ export function globToRegExp(glob: string): RegExp {
   return new RegExp(`^${escaped}$`, "i");
 }
 
+/**
+ * Puts a hostname in the same form URL parsing gives item URIs: lowercase, punycode for
+ * international names, no port, no trailing dot. Without this, "bücher.de" in a policy would never
+ * match the "xn--bcher-kva.de" that item URIs parse to, and "bank.com." would slip past a deny rule
+ * for "bank.com".
+ */
+export function normalizeHost(host: string): string {
+  let h = host.trim().toLowerCase();
+  try {
+    h = new URL(`https://${h}`).hostname || h;
+  } catch {
+    // keep the lowercase form
+  }
+  return h.replace(/\.+$/, "");
+}
+
 /** "github.com" matches github.com and *.github.com; "*.github.com" matches subdomains only. */
 export function domainMatches(pattern: string, host: string): boolean {
-  const p = pattern.toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
-  const h = host.toLowerCase();
-  if (p.startsWith("*.")) return h.endsWith(p.slice(1));
+  const raw = pattern.toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+  const wildcard = raw.startsWith("*.");
+  const p = normalizeHost(wildcard ? raw.slice(2) : raw);
+  const h = normalizeHost(host);
+  if (!p) return false;
+  if (wildcard) return h.endsWith(`.${p}`);
   return h === p || h.endsWith(`.${p}`);
 }
 

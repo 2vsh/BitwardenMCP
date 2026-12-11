@@ -138,14 +138,30 @@ export class PolicyEngine {
     return { outcome: "manual", reasons, scopes: { [item.id]: scope.name } };
   }
 
-  /** Call after secrets for these items were actually released. */
-  recordRelease(items: ItemSummary[]): void {
-    this.limiter.record("global", items.length);
+  /**
+   * Counts a read against the rate limits right away and returns a function that takes it back.
+   * Call it in the same tick as evaluateRead (no await in between) and undo it if nothing is released:
+   * counting only after release let parallel requests all pass the check before any of them was counted.
+   */
+  reserve(items: ItemSummary[]): () => void {
+    const entries: [string, number][] = [["global", items.length]];
     const byScope = new Map<string, number>();
     for (const i of items) {
       const s = this.scopeFor(i);
       if (s) byScope.set(s.name, (byScope.get(s.name) ?? 0) + 1);
     }
-    for (const [name, n] of byScope) this.limiter.record(`scope:${name}`, n);
+    for (const [name, n] of byScope) entries.push([`scope:${name}`, n]);
+    const recorded = entries.map(([key, n]) => ({ key, n, t: this.limiter.record(key, n) }));
+    let undone = false;
+    return () => {
+      if (undone) return;
+      undone = true;
+      for (const r of recorded) this.limiter.unrecord(r.key, r.n, r.t);
+    };
+  }
+
+  /** Counts a release against the rate limits (same as reserve, without the undo). */
+  recordRelease(items: ItemSummary[]): void {
+    this.reserve(items);
   }
 }

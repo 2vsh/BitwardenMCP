@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AuditSink } from "./audit/log.js";
 import { GrantStore } from "./approval/grants.js";
 import type { ApprovalRequest, ApprovalRouter } from "./approval/types.js";
-import type { Policy } from "./config.js";
+import type { Policy, ScopeConfig } from "./config.js";
 import { PolicyEngine, type Decision, type WriteOp } from "./policy/engine.js";
 import { hostnameOf, UUID_RE, type ItemSummary, type LoginPatch, type NewLogin, type SecretField, type VaultBackend } from "./vault/types.js";
 
@@ -14,6 +14,12 @@ export class DeniedError extends Error {
   ) {
     super(message);
   }
+}
+
+const approvalRank = { auto: 0, manual: 1, deny: 2 } as const;
+/** True when scope a gives an agent anything scope b does not: easier reads, more fields, or timed grants. */
+function looserThan(a: ScopeConfig, b: ScopeConfig): boolean {
+  return approvalRank[a.approval] < approvalRank[b.approval] || a.fields.some((f) => !b.fields.includes(f)) || (a.allow_grants && !b.allow_grants);
 }
 
 const domainsOf = (i: ItemSummary) => [...new Set(i.uris.map(hostnameOf).filter((h): h is string => !!h))];
@@ -72,7 +78,16 @@ export class Broker {
     const requestId = randomUUID();
     if (!args.query && !args.domain) throw new DeniedError("provide a query or a domain to search for", requestId);
     const raw = await this.vault.search({ query: args.query, url: args.domain });
-    const visible = raw.filter((i) => this.engine.isVisible(i));
+    // Backends also match the query against fields the agent may not see (the bw CLI and the file vault
+    // match usernames), which would turn search into an oracle: "does any login's username contain 'jo'?"
+    // Only keep results the query matches through fields that are shown.
+    const q = args.query?.toLowerCase();
+    const shownMatch = (i: ItemSummary) =>
+      !q ||
+      i.name.toLowerCase().includes(q) ||
+      i.uris.some((u) => u.toLowerCase().includes(q)) ||
+      (this.policy.search.expose_usernames && (i.username ?? "").toLowerCase().includes(q));
+    const visible = raw.filter((i) => this.engine.isVisible(i) && shownMatch(i));
     const max = this.policy.search.max_results;
     const results = visible.slice(0, max).map((i) => {
       const scope = this.engine.scopeFor(i)!;
@@ -194,7 +209,17 @@ export class Broker {
     const items = await this.resolveItems(args.item_ids, requestId, tool);
     const fields = [...new Set(args.fields)];
     const decision = this.engine.evaluateRead(items, fields);
-    const via = await this.gate(requestId, tool, items.length > 1 ? `Read ${items.length} logins` : "Read login", items, decision, args.reason, { fields });
+    const undo = decision.outcome === "deny" ? () => {} : this.engine.reserve(items);
+    try {
+      return await this.releaseCredentials(requestId, tool, items, fields, decision, args.reason);
+    } catch (e) {
+      undo();
+      throw e;
+    }
+  }
+
+  private async releaseCredentials(requestId: string, tool: string, items: ItemSummary[], fields: SecretField[], decision: Decision, reason: string) {
+    const via = await this.gate(requestId, tool, items.length > 1 ? `Read ${items.length} logins` : "Read login", items, decision, reason, { fields });
 
     const out = [];
     for (const s of items) {
@@ -210,7 +235,6 @@ export class Broker {
       }
       out.push(entry);
     }
-    this.engine.recordRelease(items);
     this.audit.write({ request_id: requestId, tool, event: "released", items: items.map((i) => ({ id: i.id, name: i.name })), fields, approver: via });
     return { request_id: requestId, approved_by: via, items: out };
   }
@@ -220,21 +244,50 @@ export class Broker {
     const tool = "get_totp";
     this.audit.write({ request_id: requestId, tool, event: "requested", fields: ["totp"], agent_reason: args.reason, detail: `item_id=${args.item_id}` });
     const [item] = await this.resolveItems([args.item_id], requestId, tool);
-    if (!item.hasTotp) throw new DeniedError("this login has no TOTP configured", requestId);
     const decision = this.engine.evaluateRead([item], ["totp"]);
-    const via = await this.gate(requestId, tool, "Get 2FA code", [item], decision, args.reason, { fields: ["totp"] });
+    // Check the policy first, so a scope that doesn't allow TOTP doesn't reveal whether the login has one.
+    if (decision.outcome === "deny") await this.gate(requestId, tool, "Get 2FA code", [item], decision, args.reason, { fields: ["totp"] });
+    if (!item.hasTotp) throw new DeniedError("this login has no TOTP configured", requestId);
+    const undo = this.engine.reserve([item]);
+    try {
+      return await this.releaseTotp(requestId, tool, item, decision, args.reason);
+    } catch (e) {
+      undo();
+      throw e;
+    }
+  }
+
+  private async releaseTotp(requestId: string, tool: string, item: ItemSummary, decision: Decision, reason: string) {
+    const via = await this.gate(requestId, tool, "Get 2FA code", [item], decision, reason, { fields: ["totp"] });
     const code = await this.vault.getTotp(item.id);
     if (!code) throw new DeniedError("could not generate a TOTP code", requestId);
-    this.engine.recordRelease([item]);
     this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: item.id, name: item.name }], fields: ["totp"], approver: via });
     return { request_id: requestId, approved_by: via, id: item.id, name: item.name, code: code.code, expires_in_seconds: code.expiresIn };
   }
 
+  /** Folder names the agent already knows from list_scopes: the only folders it may put a login in. */
+  private usableFolders(): string[] {
+    const names = new Map<string, string>();
+    for (const s of this.policy.scopes) {
+      if (s.approval === "deny") continue;
+      for (const f of s.match.folders ?? []) if (f.toLowerCase() !== "(none)") names.set(f.toLowerCase(), f);
+    }
+    return [...names.values()];
+  }
+
+  /**
+   * Agents may only name folders that list_scopes shows. Looking up any other name would tell them
+   * whether a hidden folder (say "Banking") exists.
+   */
   private async folderIdByName(name: string | undefined | null, requestId: string): Promise<string | null | undefined> {
     if (name === undefined) return undefined;
     if (name === null || name === "" || name === "(none)") return null;
+    const usable = this.usableFolders();
+    if (!usable.some((f) => f.toLowerCase() === name.toLowerCase())) {
+      throw new DeniedError(`folder must be one named in list_scopes (${usable.map((f) => JSON.stringify(f)).join(", ") || "none"}) or null for no folder`, requestId);
+    }
     const f = (await this.vault.listFolders()).find((x) => x.name.toLowerCase() === name.toLowerCase());
-    if (!f) throw new DeniedError(`folder "${name}" does not exist`, requestId);
+    if (!f) throw new DeniedError(`folder "${name}" does not exist in the vault`, requestId);
     return f.id;
   }
 
@@ -255,7 +308,23 @@ export class Broker {
     if (after && decision.outcome !== "deny") {
       // An edit must keep the item inside an allowed scope (no moving items out of the agent's reach, or into it).
       const afterDecision = this.engine.evaluateWrite(op, after);
-      if (afterDecision.outcome === "deny") decision = { ...afterDecision, reasons: ["after this change the item would leave the allowed scopes", ...afterDecision.reasons] };
+      const before = this.engine.scopeFor(target)!;
+      const next = this.engine.scopeFor(after);
+      if (afterDecision.outcome === "deny") {
+        decision = { ...afterDecision, reasons: ["after this change the item would leave the allowed scopes", ...afterDecision.reasons] };
+      } else if (next && next !== before) {
+        // Moving an item into a looser scope (say adding an auto-scope URL to a manual-scope login) would let one
+        // easy-to-miss approval turn every later read of it automatic. Only the owner should do that, in Bitwarden.
+        if (looserThan(next, before)) {
+          decision = {
+            outcome: "deny",
+            reasons: [`this change would move the item from scope "${before.name}" to the less restricted scope "${next.name}"; the owner must do that in Bitwarden`],
+            scopes: decision.scopes,
+          };
+        } else {
+          decision = { ...decision, reasons: [...decision.reasons, `this change moves the item from scope "${before.name}" to scope "${next.name}"`] };
+        }
+      }
     }
     return this.gate(requestId, tool, action, [target], decision, reason, { changes });
   }

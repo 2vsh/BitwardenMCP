@@ -19,7 +19,7 @@ agent ──MCP──▶ tools ──▶ broker ──▶ policy engine ──�
 - **Approval rules**
   - A scope is `auto`, `manual` or `deny`.
   - **Bulk rule:** a request for more items than `limits.max_items_per_request` (default 1) needs your approval, even in `auto` scopes. A request above `hard_max_items_per_request` is refused.
-  - **Writes** (`create_login`, `update_login`, `delete_login`) always need approval. The config schema has no way to auto-approve them, and they can also be set to `deny` per scope. An edit can't move an item out of its scope or into another one, and a new item has to land inside a scope.
+  - **Writes** (`create_login`, `update_login`, `delete_login`) always need approval. The config schema has no way to auto-approve them, and they can also be set to `deny` per scope. An edit can't move an item out of the allowed scopes or into a less restricted one (say, adding an auto-scope URL to a manual-scope login), and a new item has to land inside a scope. Agents can only put items in folders that `list_scopes` names, so they can't probe for folders you haven't exposed.
   - **Rate limits** per scope and globally. Going over them escalates to approval, or denies if you configure it that way.
   - Items you flagged with Bitwarden's **master password re-prompt** always need approval.
 - **Approval channels**, tried in order (`approval.channels`):

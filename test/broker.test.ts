@@ -4,14 +4,15 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { verifyAuditLog } from "../src/audit/log.js";
 import { DeniedError } from "../src/broker.js";
-import { IDS, setup } from "./helpers.js";
+import { examplePolicyText, IDS, setup } from "./helpers.js";
 
 describe("broker", () => {
   it("search only shows in-scope items and never secrets", async () => {
     const { broker } = setup();
     const r = await broker.search({ query: "e" });
     const names = r.results.map((x) => x.name).sort();
-    expect(names).toEqual(["GitHub", "Staging admin", "Vercel"]);
+    // GitHub's name and URL have no "e"; only its hidden username does, so it must not match.
+    expect(names).toEqual(["Staging admin", "Vercel"]);
     expect(JSON.stringify(r)).not.toMatch(/demo-.*-pw|JBSWY3DPEHPK3PXP|dev@example.com/);
   });
 
@@ -102,5 +103,65 @@ describe("broker", () => {
     lines[1] = JSON.stringify(tampered);
     writeFileSync(path, lines.join("\n") + "\n");
     expect(verifyAuditLog(path)).toMatchObject({ ok: false });
+  });
+
+  describe("audit fixes", () => {
+    it("search can't be used as an oracle on hidden usernames", async () => {
+      const { broker } = setup();
+      expect((await broker.search({ query: "dev@example" })).results).toEqual([]);
+      expect((await broker.search({ query: "admin" })).results.map((r) => r.name)).toEqual(["Staging admin"]);
+      const exposed = setup({ policyText: examplePolicyText.replace("expose_usernames: false", "expose_usernames: true") });
+      expect((await exposed.broker.search({ query: "dev@example" })).results.map((r) => r.name).sort()).toEqual(["GitHub", "Vercel"]);
+    });
+
+    it("parallel auto requests can't race past a rate limit", async () => {
+      const text = examplePolicyText.replace("rate_limit: { max_requests: 10, window_seconds: 3600, on_exceed: manual }", "rate_limit: { max_requests: 2, window_seconds: 3600, on_exceed: deny }");
+      const { broker } = setup({ policyText: text });
+      const results = await Promise.allSettled(
+        Array.from({ length: 6 }, () => broker.requestCredentials({ item_ids: [IDS.github], fields: ["password"], reason: "log in" })),
+      );
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(2);
+    });
+
+    it("denied requests don't use up the rate limit", async () => {
+      const text = examplePolicyText.replace("rate_limit: { max_requests: 10, window_seconds: 3600, on_exceed: manual }", "rate_limit: { max_requests: 2, window_seconds: 3600, on_exceed: deny }");
+      const { broker } = setup({ policyText: text, approve: false });
+      await expect(broker.requestCredentials({ item_ids: [IDS.github, IDS.vercel], fields: ["password"], reason: "bulk" })).rejects.toThrow(/did not approve/);
+      await expect(broker.requestCredentials({ item_ids: [IDS.github], fields: ["password"], reason: "log in" })).resolves.toMatchObject({ approved_by: "policy" });
+      await expect(broker.requestCredentials({ item_ids: [IDS.vercel], fields: ["password"], reason: "log in" })).resolves.toMatchObject({ approved_by: "policy" });
+    });
+
+    it("create/edit can't probe for hidden folder names", async () => {
+      const { broker, channel } = setup();
+      const a = broker.createLogin({ name: "Staging x", folder: "Finance", reason: "new account" });
+      const b = broker.createLogin({ name: "Staging x", folder: "NoSuchFolder", reason: "new account" });
+      const [ea, eb] = await Promise.allSettled([a, b]);
+      const msg = (r: PromiseSettledResult<unknown>) => ((r as PromiseRejectedResult).reason as Error).message.replace(/\(request .*\)$/, "").replace(/"(Finance|NoSuchFolder)"/, "X");
+      expect(ea.status).toBe("rejected");
+      expect(msg(ea)).toBe(msg(eb));
+      expect(msg(ea)).not.toMatch(/does not exist/);
+      await expect(broker.updateLogin({ item_id: IDS.staging, changes: { folder: "Finance" }, reason: "move it" })).rejects.toThrow(/named in list_scopes/);
+      expect(channel.seen).toHaveLength(0);
+    });
+
+    it("refuses edits that move an item into a looser scope", async () => {
+      const { broker, channel } = setup();
+      // Staging admin (manual) is in the Dev folder; adding a github.com URL would make it match dev-tools (auto).
+      await expect(
+        broker.updateLogin({ item_id: IDS.staging, changes: { uris: ["https://staging.example.com/admin", "https://github.com"] }, reason: "add url" }),
+      ).rejects.toThrow(/less restricted scope "dev-tools"/);
+      expect(channel.seen).toHaveLength(0);
+    });
+
+    it("shows the approver when an edit moves an item into a stricter scope", async () => {
+      const { broker, channel } = setup();
+      await broker.updateLogin({ item_id: IDS.github, changes: { name: "Staging GitHub", uris: ["https://staging.example.com"] }, reason: "repurpose" });
+      expect(channel.seen[0].policyReasons.join()).toMatch(/from scope "dev-tools" to scope "staging"/);
+    });
+
+    it("get_totp doesn't reveal whether a login has TOTP when its scope doesn't allow TOTP", async () => {
+      const { broker } = setup();
+      await expect(broker.getTotp({ item_id: IDS.staging, reason: "2FA prompt" })).rejects.toThrow(/does not allow field/);
+    });
   });
 });
