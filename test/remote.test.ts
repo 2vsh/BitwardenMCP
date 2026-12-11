@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -400,5 +400,147 @@ describe("remote config", () => {
     expect(p.scopes.find((s) => s.name === "staging")?.writes).toEqual({ create: "deny", edit: "deny", delete: "deny" });
     const forced = policyForIdentity(policy, { name: "y", force_manual: true, allow_writes: true });
     expect(forced.scopes.find((s) => s.name === "dev-tools")?.approval).toBe("manual");
+  });
+});
+
+describe("remote mode hardening", () => {
+  async function start(publicUrl?: (port: number) => string) {
+    const port = await freePort();
+    const statePath = join(mkdtempSync(join(tmpdir(), "bwmcp-")), "oauth-state.json");
+    let text = remotePolicy(port, statePath);
+    if (publicUrl) text = text.replace(`public_url: http://127.0.0.1:${port}`, `public_url: ${publicUrl(port)}`);
+    const remote = createRemoteApp({ policy: parsePolicy(text), vault: demoVault(), audit: { write: () => {} }, channels: {}, version: "test" });
+    const l = await remote.listen();
+    return { base: `http://127.0.0.1:${port}`, statePath, remote, close: l.close };
+  }
+  const reg = (base: string, body: unknown) =>
+    fetch(`${base}/register`, { method: "POST", headers: { "content-type": "application/json" }, body: typeof body === "string" ? body : JSON.stringify(body) });
+
+  it("limits what an unauthenticated client registration can store", async () => {
+    const s = await start();
+    try {
+      expect((await reg(s.base, { client_name: "x".repeat(101), redirect_uris: [REDIRECT] })).status).toBe(400);
+      expect((await reg(s.base, { redirect_uris: Array(6).fill(REDIRECT) })).status).toBe(400);
+      const big = JSON.stringify({ redirect_uris: [REDIRECT], software_statement: "x".repeat(20_000) });
+      expect((await reg(s.base, big)).status).toBe(413);
+
+      const r = await reg(s.base, { client_name: "ok", redirect_uris: [REDIRECT], logo_uri: "https://evil.example/x.png", contacts: ["a@b.c"], software_id: "s" });
+      expect(r.status).toBe(201);
+      const { client_id } = (await r.json()) as { client_id: string };
+      const stored = JSON.parse(readFileSync(s.statePath, "utf8")).clients[client_id];
+      expect(stored.client_name).toBe("ok");
+      expect(stored.logo_uri).toBeUndefined();
+      expect(stored.contacts).toBeUndefined();
+      expect(stored.software_id).toBeUndefined();
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("client secrets don't expire before the grant does", async () => {
+    const s = await start();
+    try {
+      const r = await reg(s.base, { client_name: "confidential", redirect_uris: [REDIRECT] });
+      const c = (await r.json()) as { client_id: string; client_secret: string; client_secret_expires_at: number };
+      expect(c.client_secret).toBeTruthy();
+      expect(c.client_secret_expires_at).toBe(0);
+      // A client stored by an older version with an already-passed expiry still authenticates.
+      const state = JSON.parse(readFileSync(s.statePath, "utf8"));
+      state.clients[c.client_id].client_secret_expires_at = 1;
+      writeFileSync(s.statePath, JSON.stringify(state));
+      const t = await fetch(`${s.base}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ grant_type: "refresh_token", client_id: c.client_id, client_secret: c.client_secret, refresh_token: "nope" }),
+      });
+      expect(((await t.json()) as { error: string }).error).toBe("invalid_grant");
+      const bad = await fetch(`${s.base}/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ grant_type: "refresh_token", client_id: c.client_id, client_secret: "wrong", refresh_token: "nope" }),
+      });
+      expect(((await bad.json()) as { error: string }).error).toBe("invalid_client");
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("drops expired grants so their clients can be evicted", async () => {
+    const s = await start();
+    try {
+      const r = await reg(s.base, { client_name: "old", redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" });
+      const { client_id } = (await r.json()) as { client_id: string };
+      const state = JSON.parse(readFileSync(s.statePath, "utf8"));
+      state.grants.g1 = { id: "g1", client_id, identity: "full", resource: `${s.base}/mcp`, created_at: 0, refresh_hash: "x", refresh_expires_at: 1, used_refresh_hashes: [] };
+      state.grants.g2 = { id: "g2", client_id, identity: "full", resource: `${s.base}/mcp`, created_at: 0, refresh_hash: "y", refresh_expires_at: Date.now() + 86_400_000, used_refresh_hashes: [] };
+      writeFileSync(s.statePath, JSON.stringify(state));
+      await new Promise((res) => setTimeout(res, 20));
+      expect((await reg(s.base, { redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" })).status).toBe(201);
+      const after = JSON.parse(readFileSync(s.statePath, "utf8"));
+      expect(Object.keys(after.grants)).toEqual(["g2"]);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("sends HSTS when the public URL is https", async () => {
+    const s = await start((port) => `https://127.0.0.1:${port}`);
+    try {
+      const r = await fetch(`${s.base}/.well-known/oauth-protected-resource/mcp`);
+      expect(r.headers.get("strict-transport-security")).toMatch(/max-age=\d+/);
+    } finally {
+      await s.close();
+    }
+    const plain = await start();
+    try {
+      const r = await fetch(`${plain.base}/.well-known/oauth-protected-resource/mcp`);
+      expect(r.headers.get("strict-transport-security")).toBeNull();
+    } finally {
+      await plain.close();
+    }
+  });
+});
+
+describe("consent lockout", () => {
+  it("locks out the guessing address, not the owner, until many addresses fail", async () => {
+    const port = await freePort();
+    const statePath = join(mkdtempSync(join(tmpdir(), "bwmcp-")), "oauth-state.json");
+    const remote = createRemoteApp({ policy: parsePolicy(remotePolicy(port, statePath)), vault: demoVault(), audit: { write: () => {} }, channels: {}, version: "test" });
+    const l = await remote.listen();
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const reg = await fetch(`${base}/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }),
+      });
+      const { client_id } = (await reg.json()) as { client_id: string };
+      // The test talks to the server over loopback, which trust_proxy "loopback" trusts, so X-Forwarded-For sets the client IP.
+      const attempt = async (ip: string, passphrase: string) => {
+        const q = new URLSearchParams({ response_type: "code", client_id, redirect_uri: REDIRECT, code_challenge: pkce().challenge, code_challenge_method: "S256" });
+        const html = await (await fetch(`${base}/authorize?${q}`, { headers: { "x-forwarded-for": ip } })).text();
+        const pending = /name="pending" value="([^"]+)"/.exec(html)![1];
+        return fetch(`${base}/oauth/consent`, {
+          method: "POST",
+          redirect: "manual",
+          headers: { "content-type": "application/x-www-form-urlencoded", "x-forwarded-for": ip },
+          body: new URLSearchParams({ pending, passphrase, identity: "full", decision: "approve" }),
+        });
+      };
+      for (let i = 0; i < 5; i++) await attempt("203.0.113.9", `wrong-${i}`);
+      const attacker = await attempt("203.0.113.9", PASS);
+      expect(attacker.status).toBe(200);
+      expect(await attacker.text()).toContain("locked");
+      // The owner, on another address, can still approve.
+      expect((await attempt("198.51.100.1", PASS)).status).toBe(302);
+
+      // Many addresses failing together lock consent for everyone.
+      for (let i = 0; i < 20; i++) await attempt(`192.0.2.${i + 1}`, "wrong");
+      const owner = await attempt("198.51.100.1", PASS);
+      expect(owner.status).toBe(200);
+      expect(await owner.text()).toContain("locked");
+    } finally {
+      await l.close();
+    }
   });
 });

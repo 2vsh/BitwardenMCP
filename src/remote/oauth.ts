@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chownSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Response } from "express";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
@@ -23,15 +23,29 @@ export const OAUTH_SCOPE = "bitwarden";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const token = (prefix: string) => `${prefix}_${randomBytes(32).toString("base64url")}`;
 const now = () => Date.now();
+/** The client address as Express computed it (honours remote.trust_proxy, so it is the real client behind nginx/Caddy). */
+const clientIp = (res: Response) => res.req?.ip ?? "-";
 
 const CODE_TTL_MS = 60_000;
 const PENDING_TTL_MS = 10 * 60_000;
 const MAX_PENDING = 50;
 const MAX_CLIENTS = 100;
 const MAX_FAILURES_PER_PENDING = 3;
+/** Wrong passphrases from one client IP before that IP is locked out for LOCKOUT_WINDOW_MS. */
 const LOCKOUT_FAILURES = 5;
 const LOCKOUT_WINDOW_MS = 15 * 60_000;
+/**
+ * Wrong passphrases from all IPs together, per hour, before consent is locked for everyone for an hour. Per-IP
+ * lockout alone would let a botnet guess faster; a global-only lockout let anyone lock the owner out with 5 tries.
+ * Either way the guessing rate stays around 20 per hour.
+ */
+const GLOBAL_LOCKOUT_FAILURES = 20;
+const GLOBAL_LOCKOUT_WINDOW_MS = 60 * 60_000;
+const MAX_TRACKED_IPS = 1000;
 const USED_REFRESH_KEPT = 20;
+/** Registration is unauthenticated: keep what a client can make us store (and show on the consent page) small. */
+const MAX_CLIENT_NAME = 100;
+const MAX_REDIRECT_URIS = 5;
 
 interface Grant {
   id: string;
@@ -109,6 +123,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
   private readonly codes = new Map<string, AuthCode>();
   private readonly accessTokens = new Map<string, AccessToken>();
   private failures: number[] = [];
+  private readonly ipFailures = new Map<string, number[]>();
   private lockedUntil = 0;
   readonly clientsStore: OAuthRegisteredClientsStore;
 
@@ -117,7 +132,9 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     this.clientsStore = {
       getClient: (id) => {
         this.reloadIfChanged();
-        return this.state.clients[id];
+        const c = this.state.clients[id];
+        // Clients registered before secrets stopped expiring carry a 30-day expiry; ignore it (see http.ts).
+        return c && { ...c, client_secret_expires_at: c.client_secret ? 0 : undefined };
       },
       registerClient: (client) => this.registerClient(client as OAuthClientInformationFull),
     };
@@ -149,7 +166,13 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     if (m !== this.stateMtime) this.load();
   }
 
+  /** Expired grants can never be refreshed again. Dropping them keeps the file small and lets their clients be evicted. */
+  private pruneExpiredGrants() {
+    for (const [id, g] of Object.entries(this.state.grants)) if (now() > g.refresh_expires_at) delete this.state.grants[id];
+  }
+
   private save() {
+    this.pruneExpiredGrants();
     mkdirSync(dirname(this.opts.statePath), { recursive: true, mode: 0o700 });
     const tmp = `${this.opts.statePath}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
@@ -166,6 +189,10 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
   private registerClient(client: OAuthClientInformationFull): OAuthClientInformationFull {
     this.reloadIfChanged();
     if (!client.redirect_uris?.length) throw new InvalidClientMetadataError("redirect_uris is required");
+    if (client.redirect_uris.length > MAX_REDIRECT_URIS) throw new InvalidClientMetadataError(`at most ${MAX_REDIRECT_URIS} redirect_uris`);
+    if (client.client_name !== undefined && client.client_name.length > MAX_CLIENT_NAME) {
+      throw new InvalidClientMetadataError(`client_name is longer than ${MAX_CLIENT_NAME} characters`);
+    }
     for (const uri of client.redirect_uris) {
       if (!this.redirectAllowed(String(uri))) {
         throw new InvalidClientMetadataError(`redirect_uri ${uri} is not allowed by this server (see remote.allowed_redirect_uris)`);
@@ -176,6 +203,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       throw new InvalidClientMetadataError("only authorization_code and refresh_token grants are supported");
     }
     // Registration is unauthenticated, so cap stored clients. Evict the oldest clients that hold no grant.
+    this.pruneExpiredGrants();
     const ids = Object.keys(this.state.clients);
     if (ids.length >= MAX_CLIENTS) {
       const withGrants = new Set(Object.values(this.state.grants).map((g) => g.client_id));
@@ -185,7 +213,20 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       if (!evictable.length) throw new InvalidClientMetadataError("too many registered clients");
       delete this.state.clients[evictable[0]];
     }
-    const stored: OAuthClientInformationFull = { ...client, grant_types: grantTypes, scope: OAUTH_SCOPE };
+    // Keep only the fields this server uses. The rest (logo_uri, jwks, contacts, software_statement, ...) is never read,
+    // and storing it would let anyone grow the state file that is rewritten on every token refresh.
+    const stored: OAuthClientInformationFull = {
+      client_id: client.client_id,
+      client_id_issued_at: client.client_id_issued_at,
+      client_secret: client.client_secret,
+      client_secret_expires_at: client.client_secret_expires_at,
+      client_name: client.client_name,
+      redirect_uris: client.redirect_uris,
+      token_endpoint_auth_method: client.token_endpoint_auth_method,
+      grant_types: grantTypes,
+      response_types: client.response_types,
+      scope: OAUTH_SCOPE,
+    };
     this.state.clients[stored.client_id] = stored;
     this.save();
     return stored;
@@ -202,8 +243,27 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     }
   }
 
-  private locked(): boolean {
-    return now() < this.lockedUntil;
+  private locked(ip: string): boolean {
+    if (now() < this.lockedUntil) return true;
+    const recent = (this.ipFailures.get(ip) ?? []).filter((t) => now() - t < LOCKOUT_WINDOW_MS);
+    return recent.length >= LOCKOUT_FAILURES;
+  }
+
+  private recordFailure(ip: string) {
+    const t = now();
+    this.failures = [...this.failures.filter((f) => t - f < GLOBAL_LOCKOUT_WINDOW_MS), t];
+    if (this.failures.length >= GLOBAL_LOCKOUT_FAILURES) {
+      this.lockedUntil = t + GLOBAL_LOCKOUT_WINDOW_MS;
+      this.opts.log?.("consent locked for everyone for an hour after many wrong passphrases from several addresses");
+    }
+    const mine = [...(this.ipFailures.get(ip) ?? []).filter((f) => t - f < LOCKOUT_WINDOW_MS), t];
+    this.ipFailures.set(ip, mine);
+    if (mine.length === LOCKOUT_FAILURES) this.opts.log?.(`consent locked for 15 minutes for ${ip} after repeated wrong passphrases`);
+    if (this.ipFailures.size > MAX_TRACKED_IPS) {
+      for (const [k, v] of this.ipFailures) if (!v.some((f) => t - f < LOCKOUT_WINDOW_MS)) this.ipFailures.delete(k);
+      // Still too many live entries: drop the oldest. The global limit still holds.
+      while (this.ipFailures.size > MAX_TRACKED_IPS) this.ipFailures.delete(this.ipFailures.keys().next().value!);
+    }
   }
 
   async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
@@ -238,7 +298,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
         clientId: p.client.client_id,
         redirectUri: p.params.redirectUri,
         identities: this.opts.identities,
-        error: this.locked() ? "Too many wrong passphrases. Approvals are locked for a few minutes." : error,
+        error: this.locked(clientIp(res)) ? "Too many wrong passphrases. Approvals are locked for a few minutes." : error,
       }),
     );
   }
@@ -266,7 +326,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       redirect({ error: "access_denied", error_description: "the owner declined this connection" });
       return;
     }
-    if (this.locked()) {
+    if (this.locked(clientIp(res))) {
       this.sendConsent(res, p);
       return;
     }
@@ -277,11 +337,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     }
     if (!verifyPin(get("passphrase"), this.opts.ownerPassphraseHash)) {
       p.failures++;
-      this.failures = [...this.failures.filter((t) => now() - t < LOCKOUT_WINDOW_MS), now()];
-      if (this.failures.length >= LOCKOUT_FAILURES) {
-        this.lockedUntil = now() + LOCKOUT_WINDOW_MS;
-        this.opts.log?.("consent locked for 15 minutes after repeated wrong passphrases");
-      }
+      this.recordFailure(clientIp(res));
       this.opts.audit.write({ request_id: randomUUID(), tool: "oauth_consent", event: "denied", actor, detail: "wrong owner passphrase" });
       if (p.failures >= MAX_FAILURES_PER_PENDING) {
         this.pending.delete(p.id);
@@ -458,6 +514,12 @@ export function revokeAllGrants(statePath: string, alsoClients: boolean): number
   if (alsoClients) state.clients = {};
   const tmp = `${statePath}.revoke.tmp`;
   writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+  // Run with sudo, the new file would belong to root and the server (its own user) could no longer read it,
+  // which breaks every OAuth request. Keep the original owner.
+  if (process.getuid?.() === 0) {
+    const st = statSync(statePath);
+    chownSync(tmp, st.uid, st.gid);
+  }
   renameSync(tmp, statePath);
   return n;
 }

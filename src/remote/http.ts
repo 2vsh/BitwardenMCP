@@ -117,8 +117,13 @@ export function createRemoteApp(opts: RemoteServerOptions) {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("Cache-Control", "no-store");
+    if (issuer.protocol === "https:") res.setHeader("Strict-Transport-Security", "max-age=31536000");
     next();
   });
+
+  // Client registration is unauthenticated. Parse its body here with a small limit (the SDK's own parser allows 100kb
+  // and then skips an already-parsed body).
+  app.post("/register", express.json({ limit: "16kb" }));
 
   app.use(
     mcpAuthRouter({
@@ -127,6 +132,10 @@ export function createRemoteApp(opts: RemoteServerOptions) {
       resourceServerUrl: resource,
       scopesSupported: [OAUTH_SCOPE, "offline_access"],
       resourceName: "Bitwarden MCP",
+      // The SDK's default makes client secrets expire after 30 days, which silently breaks refresh for confidential
+      // clients when refresh_token_ttl_days is longer. A secret is worth nothing without an owner-approved grant, and
+      // grants carry their own expiry, so secrets don't expire on their own.
+      clientRegistrationOptions: { clientSecretExpirySeconds: 0 },
     }),
   );
 
@@ -231,6 +240,12 @@ export function createRemoteApp(opts: RemoteServerOptions) {
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    // Body-parser errors (oversized or malformed bodies) are the client's fault: answer them as such.
+    const status = (err as { status?: number })?.status;
+    if (typeof status === "number" && status >= 400 && status < 500) {
+      if (!res.headersSent) res.status(status).json({ error: status === 413 ? "request_too_large" : "invalid_request" });
+      return;
+    }
     log(`http error: ${(err as Error)?.message ?? err}`);
     if (!res.headersSent) res.status(500).json({ error: "server_error" });
   });
