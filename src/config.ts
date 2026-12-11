@@ -374,10 +374,15 @@ export function resolvePasswordFile(p: string): string {
   return expandHome(p);
 }
 
-/** Reads a password file (first line), warning if it is readable by group/others. */
+/**
+ * Reads a password file (first line), warning if it is readable by group/others.
+ * systemd credentials are exempt: systemd always mounts them 0440 (plus an ACL for the service user)
+ * inside a per-service private directory, so the mode bits say nothing about who can read them.
+ */
 export function readPasswordFile(p: string, warn?: (msg: string) => void): string {
   const full = resolvePasswordFile(p);
-  if (process.platform !== "win32" && statSync(full).mode & 0o077) warn?.(`password file ${full} is accessible by group/others; chmod 600 it`);
+  const isCredential = p.startsWith("credential:");
+  if (!isCredential && process.platform !== "win32" && statSync(full).mode & 0o077) warn?.(`password file ${full} is accessible by group/others; chmod 600 it`);
   const pw = readFileSync(full, "utf8").split(/\r?\n/)[0];
   if (!pw) throw new Error(`password file ${full} is empty`);
   return pw;

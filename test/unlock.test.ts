@@ -79,6 +79,22 @@ describe("password_file unlock", () => {
       delete process.env.CREDENTIALS_DIRECTORY;
     }
   });
+
+  it("accepts a systemd credential mounted 0440, which is how systemd always mounts them", async () => {
+    const p = tmpFile("correct horse\n", 0o440);
+    process.env.CREDENTIALS_DIRECTORY = join(p, "..");
+    try {
+      expect(readPasswordFile("credential:pw")).toBe("correct horse");
+      const u = makeUnlocker({ mode: "password_file", passwordFile: "credential:pw", approval: "auto", router: new ApprovalRouter([], 1000), web: newWeb(), timeoutMs: 1000, maxAttempts: 3, openBrowser: false });
+      const c = checker("correct horse");
+      await u(ctx, c.fn);
+      expect(c.tried).toEqual(["correct horse"]);
+      // The same mode on a plain path is still refused.
+      expect(() => readPasswordFile(p)).toThrow(/chmod 600/);
+    } finally {
+      delete process.env.CREDENTIALS_DIRECTORY;
+    }
+  });
 });
 
 async function login(c: WebChannel) {
