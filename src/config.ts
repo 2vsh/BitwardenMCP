@@ -368,7 +368,7 @@ export function resolvePasswordFile(p: string): string {
     const dir = process.env.CREDENTIALS_DIRECTORY;
     if (!dir) throw new Error(`${p}: CREDENTIALS_DIRECTORY is not set (use LoadCredential= in the systemd unit)`);
     const name = p.slice("credential:".length);
-    if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error(`${p}: invalid credential name`);
+    if (!/^[A-Za-z0-9._-]+$/.test(name) || name === "." || name === "..") throw new Error(`${p}: invalid credential name`);
     return resolve(dir, name);
   }
   return expandHome(p);

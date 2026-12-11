@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 
 export interface AuditEvent {
@@ -49,31 +49,67 @@ export class AuditLog implements AuditSink {
   private seq = 0;
   private prev = GENESIS;
 
-  constructor(private readonly path: string | null) {
+  /** Set when the file doesn't end in a newline (a write was cut off), so the next entry starts on its own line. */
+  private needsNewline = false;
+  /** Set when the existing file failed verification at startup; recorded in the log by the first write. */
+  private startupProblem: string | null = null;
+
+  constructor(
+    private readonly path: string | null,
+    warn?: (msg: string) => void,
+  ) {
     if (!path) return;
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    if (existsSync(path)) {
-      const lines = readFileSync(path, "utf8").trim().split("\n").filter(Boolean);
-      const last = lines.at(-1);
-      if (last) {
-        const rec = JSON.parse(last) as AuditRecord;
-        this.seq = rec.seq;
-        this.prev = rec.hash;
+    if (!existsSync(path)) return;
+    // appendFileSync's mode only applies when it creates the file; tighten one created by something else.
+    if (process.platform !== "win32" && statSync(path).mode & 0o077) chmodSync(path, 0o600);
+    const text = readFileSync(path, "utf8");
+    this.needsNewline = text.length > 0 && !text.endsWith("\n");
+    // Continue from the last entry that parses, so a torn final line can't stop the server starting.
+    const lines = text.split("\n").filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const rec = JSON.parse(lines[i]) as AuditRecord;
+        if (typeof rec.seq === "number" && typeof rec.hash === "string") {
+          this.seq = rec.seq;
+          this.prev = rec.hash;
+          break;
+        }
+      } catch {
+        /* keep looking */
       }
+    }
+    const v = verifyAuditLog(path);
+    if (!v.ok) {
+      this.startupProblem = `existing audit log failed verification at startup: ${v.error}`;
+      warn?.(`${path}: ${this.startupProblem}. New entries continue after its last readable entry; investigate before trusting it.`);
     }
   }
 
   write(e: AuditEvent): AuditRecord {
+    if (this.startupProblem) {
+      const problem = this.startupProblem;
+      this.startupProblem = null;
+      this.write({ request_id: "audit", tool: "audit", event: "error", detail: problem });
+    }
     const base = { seq: this.seq + 1, ts: new Date().toISOString(), ...e, prev: this.prev };
     const rec: AuditRecord = { ...base, hash: hashRecord(base) };
-    if (this.path) appendFileSync(this.path, JSON.stringify(rec) + "\n", { mode: 0o600 });
+    if (this.path) {
+      appendFileSync(this.path, (this.needsNewline ? "\n" : "") + JSON.stringify(rec) + "\n", { mode: 0o600 });
+      this.needsNewline = false;
+    }
     this.seq = rec.seq;
     this.prev = rec.hash;
     return rec;
   }
 }
 
-export function verifyAuditLog(path: string): { ok: boolean; entries: number; error?: string } {
+/**
+ * Checks the hash chain. Note what a chain alone can't show: entries cut off the END of the file, or a
+ * whole file rewritten by someone who recomputes every hash. Compare `last` with a copy you keep
+ * elsewhere (it is printed by `verify-audit`) to catch those.
+ */
+export function verifyAuditLog(path: string): { ok: boolean; entries: number; error?: string; last?: { seq: number; hash: string } } {
   const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
   let prev = GENESIS;
   for (let i = 0; i < lines.length; i++) {
@@ -84,9 +120,11 @@ export function verifyAuditLog(path: string): { ok: boolean; entries: number; er
       return { ok: false, entries: i, error: `line ${i + 1}: not valid JSON` };
     }
     const { hash, ...rest } = rec;
+    if (rec.seq !== i + 1) return { ok: false, entries: i, error: `line ${i + 1}: sequence number ${String(rec.seq)} out of order` };
     if (rec.prev !== prev) return { ok: false, entries: i, error: `line ${i + 1}: chain broken (prev hash mismatch)` };
     if (hashRecord(rest) !== hash) return { ok: false, entries: i, error: `line ${i + 1}: entry was modified` };
     prev = hash;
   }
-  return { ok: true, entries: lines.length };
+  const lastRec = lines.length ? (JSON.parse(lines[lines.length - 1]) as AuditRecord) : null;
+  return { ok: true, entries: lines.length, ...(lastRec ? { last: { seq: lastRec.seq, hash: lastRec.hash } } : {}) };
 }

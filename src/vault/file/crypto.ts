@@ -41,6 +41,8 @@ export function checkKdfParams(k: KdfParams): void {
   if (k.alg !== "argon2id") throw new Error(`unsupported KDF ${String(k.alg)}`);
   const salt = Buffer.from(k.salt ?? "", "base64");
   if (salt.length < 16) throw new Error("vault header has a short salt");
+  if (![k.t, k.m, k.p].every((x) => typeof x === "number" && Number.isInteger(x))) throw new Error("vault header has malformed KDF parameters");
+  if (k.m < 8 * k.p) throw new Error("vault header has KDF memory below 8 KiB per lane");
   if (k.t < MIN_KDF.t || k.m < MIN_KDF.m || k.p < MIN_KDF.p) {
     throw new Error("vault header has KDF parameters below the minimum; refusing to use it");
   }

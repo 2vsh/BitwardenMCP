@@ -33,6 +33,23 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictSUIDSGID=true
 LockPersonality=true
 UMask=0077
+# The service needs no privileges, devices or kernel interfaces.
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+# Other users' processes (and their environments/command lines) are hidden from this service.
+ProtectProc=invisible
+RestrictNamespaces=true
+RestrictRealtime=true
+RemoveIPC=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Not set: MemoryDenyWriteExecute=true breaks Node's JIT.
 
 [Install]
 WantedBy=multi-user.target

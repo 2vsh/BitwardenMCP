@@ -91,6 +91,17 @@ describe("FileVaultStore", () => {
     await expect(new FileVaultStore(dir).unlock(PW)).rejects.toThrow(/below the minimum/);
   });
 
+  it("refuses a header with non-integer or inconsistent KDF parameters", async () => {
+    (await new FileVaultStore(dir).create(PW, FAST)).wipe();
+    const orig = readFileSync(join(dir, "vault.json"), "utf8");
+    for (const patch of [{ t: "3" }, { t: 2.5 }, { m: 19 * 1024 + 0.5 }, { p: 64, m: 19 * 1024 * 0 + 256 }]) {
+      const h = JSON.parse(orig);
+      Object.assign(h.kdf, patch);
+      writeFileSync(join(dir, "vault.json"), JSON.stringify(h));
+      await expect(new FileVaultStore(dir).unlock(PW)).rejects.toThrow(/KDF|minimum/);
+    }
+  });
+
   it("changes the password and re-encrypts everything", async () => {
     const s = await new FileVaultStore(dir).create(PW, FAST);
     const id = s.write(null, { name: "A", folder: null, uris: [], username: null, reprompt: false }, { password: "a-pw", notes: null, totp: null });

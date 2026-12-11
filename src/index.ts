@@ -82,7 +82,11 @@ async function main() {
     const explicit = process.argv[3] && !process.argv[3].startsWith("--") ? process.argv[3] : undefined;
     const path = expandHome(explicit ?? loadPolicy(policyPath).policy.audit.path);
     const r = verifyAuditLog(path);
-    process.stdout.write(r.ok ? `OK: ${r.entries} entries, hash chain intact\n` : `TAMPERED: ${r.error}\n`);
+    process.stdout.write(
+      r.ok
+        ? `OK: ${r.entries} entries, hash chain intact${r.last ? `\nlast entry: seq ${r.last.seq}, hash ${r.last.hash}\n(keep a copy of this elsewhere: the chain alone can't show entries cut off the end)` : ""}\n`
+        : `TAMPERED: ${r.error}\n`,
+    );
     process.exitCode = r.ok ? 0 : 1;
     return;
   }
@@ -123,7 +127,7 @@ async function main() {
       throw new Error("refusing to start remote mode: add a `remote:` section (public_url, owner_passphrase_hash) to the policy. See README → Remote mode.");
     }
     const web = await buildWebChannel(policy, false); // headless server: never try to open a browser
-    const audit = new AuditLog(expandHome(policy.audit.path));
+    const audit = new AuditLog(expandHome(policy.audit.path), (m) => log(`warning: ${m}`));
     // Unlock approvals (unlock_approval: manual) can't use elicitation here: there may be no client session.
     const unlockChannels = policy.approval.channels.flatMap((c): ApprovalChannel[] => (c === "elicitation" ? [] : c === "web" ? [web] : push[c] ? [push[c]!] : []));
     const unlockRouter = new ApprovalRouter(unlockChannels, policy.approval.timeout_seconds * 1000, policy.approval.push.map((c) => push[c]!));
@@ -158,7 +162,7 @@ async function main() {
   const channels: ApprovalChannel[] = policy.approval.channels.map((c) => (c === "elicitation" ? elicitation : c === "web" ? web : push[c]!));
   const alsoNotify = policy.approval.push.map((c) => push[c]!);
   const router = new ApprovalRouter(channels, policy.approval.timeout_seconds * 1000, alsoNotify);
-  const audit = new AuditLog(expandHome(policy.audit.path));
+  const audit = new AuditLog(expandHome(policy.audit.path), (m) => log(`warning: ${m}`));
 
   const { vault, session } = await wireVault(policy, built, {
     router,
