@@ -106,7 +106,7 @@ export function registerTools(server: McpServer, broker: Broker, session?: Vault
     "get_totp",
     {
       title: "Get current 2FA code",
-      description: "Get the current TOTP (2FA) code for one login, plus how many seconds it stays valid.",
+      description: "Get the current TOTP or Steam Guard code for one login, plus how many seconds it stays valid.",
       inputSchema: { item_id: itemId.describe("Item id from search_logins"), reason },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },

@@ -20,13 +20,28 @@ function base32Decode(input: string): Buffer {
   return Buffer.from(out);
 }
 
-/** RFC 6238 TOTP. Accepts a bare base32 secret or an otpauth:// URI. */
+const STEAM_ALPHABET = "23456789BCDFGHJKMNPQRTVWXY";
+
+function steamCode(value: number): string {
+  // Steam takes the least significant character first.
+  let code = "";
+  for (let i = 0; i < 5; i++) {
+    code += STEAM_ALPHABET[value % STEAM_ALPHABET.length];
+    value = Math.floor(value / STEAM_ALPHABET.length);
+  }
+  return code;
+}
+
+/** RFC 6238 TOTP and Bitwarden's steam:// variant, computed from a single seed. */
 export function generateTotp(seed: string, now: number = Date.now()): TotpCode {
   let secret = seed;
   let digits = 6;
   let period = 30;
   let algorithm = "sha1";
-  if (seed.startsWith("otpauth://")) {
+  const steam = /^steam:\/\//i.test(seed);
+  if (steam) {
+    secret = seed.slice("steam://".length);
+  } else if (seed.startsWith("otpauth://")) {
     const url = new URL(seed);
     secret = url.searchParams.get("secret") ?? "";
     digits = Number(url.searchParams.get("digits") ?? 6);
@@ -34,6 +49,7 @@ export function generateTotp(seed: string, now: number = Date.now()): TotpCode {
     algorithm = (url.searchParams.get("algorithm") ?? "SHA1").toLowerCase();
   }
   const key = base32Decode(secret);
+  if (!key.length) throw new Error("empty TOTP secret");
   const counter = Math.floor(now / 1000 / period);
   const buf = Buffer.alloc(8);
   buf.writeBigUInt64BE(BigInt(counter));
@@ -44,7 +60,7 @@ export function generateTotp(seed: string, now: number = Date.now()): TotpCode {
     ((hmac[offset + 1] & 0xff) << 16) |
     ((hmac[offset + 2] & 0xff) << 8) |
     (hmac[offset + 3] & 0xff);
-  const code = (bin % 10 ** digits).toString().padStart(digits, "0");
+  const code = steam ? steamCode(bin) : (bin % 10 ** digits).toString().padStart(digits, "0");
   const expiresIn = period - (Math.floor(now / 1000) % period);
   return { code, expiresIn };
 }

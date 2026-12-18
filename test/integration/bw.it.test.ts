@@ -103,7 +103,9 @@ scopes:
     const totp = await broker.getTotp({ item_id: created.id, reason: "2FA" });
     expect(totp.code).toMatch(/^\d{6}$/);
 
-    const updated = await vault.update(created.id, { name: "IT eBay (main)" });
+    const updated = await vault.update(created.id, { name: "IT eBay (main)", totp: "steam://HXDMVJECJJWSRB3HWIZR4IFUGFTMXBOZ" });
+    const steam = await broker.getTotp({ item_id: created.id, reason: "Steam Guard" });
+    expect(steam.code).toMatch(/^[23456789BCDFGHJKMNPQRTVWXY]{5}$/);
     expect(updated.name).toBe("IT eBay (main)");
     await vault.delete(created.id);
     expect(await vault.getSummary(created.id)).toMatchObject({ id: created.id }); // in trash, still fetchable by id

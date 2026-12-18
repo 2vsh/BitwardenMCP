@@ -73,9 +73,22 @@ describe("broker", () => {
     expect(r.items[0]).toHaveProperty("totp.code");
   });
 
+  it("returns Steam Guard codes through both tools from the approved snapshot only", async () => {
+    const { broker, vault } = setup();
+    const seed = "steam://HXDMVJECJJWSRB3HWIZR4IFUGFTMXBOZ";
+    await vault.update(IDS.github, { totp: seed });
+    vault.getTotp = async () => { throw new Error("unexpected second lookup"); };
+    const single = await broker.getTotp({ item_id: IDS.github, reason: "login" });
+    const batch = await broker.requestCredentials({ item_ids: [IDS.github], fields: ["totp"], reason: "login" });
+    const format = /^[23456789BCDFGHJKMNPQRTVWXY]{5}$/;
+    expect(single.code).toMatch(format);
+    expect(batch.items[0].totp).toMatchObject({ code: expect.stringMatching(format) });
+    expect(JSON.stringify([single, batch])).not.toContain(seed.slice(8));
+  });
+
   it("refuses unsupported seeds without delegating to a second vault lookup", async () => {
     const { broker, vault } = setup();
-    await vault.update(IDS.github, { totp: "steam://JBSWY3DPEHPK3PXP" });
+    await vault.update(IDS.github, { totp: "unknown://JBSWY3DPEHPK3PXP" });
     vault.getTotp = async () => ({ code: "wrong", expiresIn: 10 });
     await expect(broker.getTotp({ item_id: IDS.github, reason: "login" })).rejects.toThrow("could not generate a TOTP code");
   });

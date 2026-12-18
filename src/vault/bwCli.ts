@@ -211,14 +211,7 @@ export class BwCliBackend implements VaultBackend {
   async getTotp(id: string): Promise<TotpCode | null> {
     const item = await this.rawItem(id);
     const seed = item?.login?.totp;
-    if (!seed) return null;
-    try {
-      return generateTotp(seed);
-    } catch {
-      // Non-standard seeds (e.g. steam://) are delegated to the CLI.
-      const code = (await this.run(["get", "totp", id])).trim();
-      return { code, expiresIn: 30 - (Math.floor(Date.now() / 1000) % 30) };
-    }
+    return seed ? generateTotp(seed) : null;
   }
 
   private static encode(obj: unknown): string {

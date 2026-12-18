@@ -14,7 +14,7 @@ agent ──MCP──▶ tools ──▶ broker ──▶ policy engine ──�
 ```
 
 - **Scopes.** You define scopes in `policy.yaml` by folder, domain, item name, item id, organization or collection. Anything no scope matches doesn't exist as far as the agent can tell. Search hides it, and requesting its id gives the same "not found or not in any allowed scope" error as a made-up id.
-- **Least privilege per field.** Each scope lists the fields it grants (`username`, `password`, `totp`, `uris`, `notes`). `totp` returns only the current code. The server generates it from the same login it checked, using a Base32 seed or an `otpauth://` URI. CLI-only formats such as `steam://` are refused.
+- **Least privilege per field.** Each scope lists the fields it grants (`username`, `password`, `totp`, `uris`, `notes`). `totp` returns only the current code. The server generates it from the same login it checked, using a Base32 seed, an `otpauth://` URI or a Bitwarden `steam://` key. Steam Guard codes have five characters and rotate every 30 seconds. Both `get_totp` and `request_credentials` support them without a second vault lookup.
 - **Search returns metadata only**: id, name, hostnames, scope, and which fields you can ask for. Text searches match names and hostnames. Usernames are searchable and visible only when you enable `search.expose_usernames`. URL paths and query strings are excluded.
 - **Approval rules**
   - A scope is `auto`, `manual` or `deny`. Before releasing credentials or codes, the broker checks the login metadata again. If it changed during approval, request access again.
