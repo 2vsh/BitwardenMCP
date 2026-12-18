@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -112,6 +113,41 @@ describe("FileVaultStore", () => {
     renameSync(backup, join(dir, where));
     expect(readdirSync(join(dir, ".."))).toEqual(["vault"]);
     expect((await store.unlock(PW))?.readSecret(id)?.password).toBe("original");
+  });
+
+  it("excludes a second process during rotation and refuses stale keys afterwards", async () => {
+    const store = new FileVaultStore(dir);
+    const s = await store.create(PW, FAST);
+    const stale = (await store.unlock(PW))!;
+    const meta = { name: "synthetic", folder: null, uris: [], username: null, reprompt: false };
+    const secret = { password: "test-only", notes: null, totp: null };
+    const id = s.write(null, meta, secret);
+    // Rotation holds the sibling lock even while Argon2 yields. Block this
+    // event loop until an independent process attempts a competing mutation.
+    const rotating = s.changePassword("brand new password", FAST);
+    const child = `
+      import { createServer } from "vite";
+      import assert from "node:assert/strict";
+      const server = await createServer({ configFile: false, server: { middlewareMode: true, hmr: false, watch: null } });
+      try {
+        const { FileVaultStore } = await server.ssrLoadModule("/src/vault/file/store.ts");
+        const writer = await new FileVaultStore(process.argv[1] + "/").unlock(process.argv[2]);
+        assert.throws(() => writer.trash(process.argv[3]), /vault busy/);
+      } finally {
+        await server.close();
+      }
+    `;
+    execFileSync(process.execPath, ["--input-type=module", "-e", child, dir, PW, id], { timeout: 15000 });
+    await rotating;
+    expect(() => stale.write(id, meta, secret)).toThrow(/unlock again/);
+    expect(() => stale.purge(id)).toThrow();
+    await expect(stale.changePassword(PW, FAST)).rejects.toThrow();
+    const backup = new FileVaultStore(join(dir, "rotation-backup"));
+    expect(await backup.unlock(PW)).toBeNull();
+    expect((await backup.unlock("brand new password"))!.readSecret(id)).toEqual(secret);
+    expect((await store.unlock("brand new password"))!.readSecret(id)).toEqual(secret);
+    s.purge(id);
+    expect((await backup.unlock("brand new password"))!.readSecret(id)).toBeNull();
   });
 
   it("changes the password and re-encrypts everything", async () => {

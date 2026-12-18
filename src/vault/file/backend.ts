@@ -150,15 +150,11 @@ export class FileVaultBackend implements VaultBackend, Lockable {
 
   async update(id: string, patch: LoginPatch): Promise<ItemSummary> {
     if (!UUID_RE.test(id)) throw new Error("invalid item id");
-    const meta = this.s.readMeta(id);
-    const sec = this.s.readSecret(id);
-    if (!meta || !sec) throw new Error("item not found");
-    const folder = patch.folderId !== undefined ? await this.folderName(patch.folderId) : meta.folder;
-    this.s.write(
-      id,
+    const folder = patch.folderId !== undefined ? await this.folderName(patch.folderId) : undefined;
+    this.s.update(id, (meta, sec) => [
       {
         name: patch.name ?? meta.name,
-        folder,
+        folder: folder === undefined ? meta.folder : folder,
         uris: patch.uris ?? meta.uris,
         username: patch.username !== undefined ? patch.username : meta.username,
         reprompt: meta.reprompt,
@@ -169,7 +165,7 @@ export class FileVaultBackend implements VaultBackend, Lockable {
         notes: patch.notes !== undefined ? patch.notes : sec.notes,
         totp: patch.totp !== undefined ? patch.totp : sec.totp,
       },
-    );
+    ]);
     return (await this.getSummary(id))!;
   }
 

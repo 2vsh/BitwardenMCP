@@ -69,7 +69,7 @@ const Identity = z
     name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/, "letters, digits, - and _ only"),
     description: z.string().optional(),
     /** Policy scope names this identity may use. Omit for all scopes. Other scopes behave as if set to deny. */
-    scopes: z.array(z.string().min(1)).min(1).optional(),
+    scopes: z.array(z.string().min(1)).optional(),
     /** Treat every read as manual for this identity, even in auto scopes. */
     force_manual: z.boolean().default(false),
     /** When false, create/edit/delete are always denied for this identity. */
@@ -98,7 +98,7 @@ const Remote = z
     allowed_client_ips: z.array(z.string().min(1)).optional(),
     max_sessions: z.number().int().positive().max(1000).default(20),
     session_idle_minutes: z.number().int().positive().max(24 * 60).default(30),
-    /** Who a connection acts as. Chosen on the consent page. Omit for a single "owner" identity with every scope. */
+    /** Who a connection acts as. Chosen on the consent page. Omit for a single "owner" identity with no scopes. */
     identities: z.array(Identity).min(1).optional(),
   })
   .strict();

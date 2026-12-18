@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, rmdirSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { UUID_RE } from "../types.js";
 import { checkKdfParams, DecryptError, deriveKey, newKdfParams, openJson, sealJson, type Box, type KdfParams } from "./crypto.js";
 
@@ -55,6 +55,8 @@ export interface StoredSecret {
   totp: string | null;
 }
 
+type InputMeta = Omit<StoredMeta, "updatedAt" | "hasPassword" | "hasTotp">;
+
 const aad = (vaultId: string, kind: string, id = "") => `${FORMAT}:v${VERSION}:${vaultId}:${kind}:${id}`;
 
 function writeAtomic(path: string, data: string) {
@@ -63,8 +65,22 @@ function writeAtomic(path: string, data: string) {
   renameSync(tmp, path);
 }
 
+// Sibling survives the two directory renames. Never steal a potentially live
+// lock based on its age (a slow KDF or a suspended process can resume).
+function acquire(dir: string): () => void {
+  const lock = resolve(dir) + ".lock";
+  mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
+  try {
+    mkdirSync(lock, { mode: 0o700 });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") throw new Error("vault busy, retry after the active writer finishes");
+    throw e;
+  }
+  return () => rmdirSync(lock);
+}
+
 export class FileVaultStore {
-  constructor(readonly dir: string) {}
+  constructor(readonly dir: string) { this.dir = resolve(dir); }
 
   get headerPath() {
     return join(this.dir, "vault.json");
@@ -85,17 +101,22 @@ export class FileVaultStore {
 
   /** Creates a new, empty vault. Fails if one already exists in the directory. */
   async create(password: string, kdf: Partial<Pick<KdfParams, "t" | "m" | "p">> = {}): Promise<UnlockedStore> {
-    if (this.exists()) throw new Error(`a vault already exists in ${this.dir}`);
-    const params = newKdfParams(kdf);
-    checkKdfParams(params);
-    mkdirSync(join(this.dir, "items"), { recursive: true, mode: 0o700 });
-    mkdirSync(join(this.dir, "trash"), { recursive: true, mode: 0o700 });
-    if (process.platform !== "win32") chmodSync(this.dir, 0o700);
-    const vaultId = randomUUID();
-    const key = await deriveKey(password, params);
-    const header: Header = { format: FORMAT, version: VERSION, vault_id: vaultId, kdf: params, check: sealJson(key, CHECK_PLAINTEXT, aad(vaultId, "check")) };
-    writeAtomic(this.headerPath, JSON.stringify(header, null, 2) + "\n");
-    return new UnlockedStore(this.dir, vaultId, key, params);
+    const release = acquire(this.dir);
+    try {
+      if (this.exists()) throw new Error(`a vault already exists in ${this.dir}`);
+      const params = newKdfParams(kdf);
+      checkKdfParams(params);
+      mkdirSync(join(this.dir, "items"), { recursive: true, mode: 0o700 });
+      mkdirSync(join(this.dir, "trash"), { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") chmodSync(this.dir, 0o700);
+      const vaultId = randomUUID();
+      const key = await deriveKey(password, params);
+      const header: Header = { format: FORMAT, version: VERSION, vault_id: vaultId, kdf: params, check: sealJson(key, CHECK_PLAINTEXT, aad(vaultId, "check")) };
+      writeAtomic(this.headerPath, JSON.stringify(header, null, 2) + "\n");
+      return new UnlockedStore(this.dir, vaultId, key, params);
+    } finally {
+      release();
+    }
   }
 
   /** Derives the key and verifies it. Returns null for a wrong password. */
@@ -128,6 +149,32 @@ export class UnlockedStore {
   private get k(): Buffer {
     if (this.wiped) throw new Error("vault is locked");
     return this.key;
+  }
+
+  private acquireWriter(): () => void {
+    const release = acquire(this.dir);
+    try {
+      if (lstatSync(this.dir).isSymbolicLink()) throw new Error("configure the real vault directory, not a symlink");
+      const h = JSON.parse(readFileSync(join(this.dir, "vault.json"), "utf8")) as Header;
+      if (h.vault_id !== this.vaultId || h.kdf.salt !== this.kdf.salt ||
+          openJson<string>(this.k, h.check, aad(this.vaultId, "check")) !== CHECK_PLAINTEXT) {
+        this.wipe();
+        throw new Error("vault changed, unlock again before writing");
+      }
+      return release;
+    } catch (e) {
+      release();
+      throw e;
+    }
+  }
+
+  private mutate<T>(action: () => T): T {
+    const release = this.acquireWriter();
+    try {
+      return action();
+    } finally {
+      release();
+    }
   }
 
   private itemPath(id: string, where: "items" | "trash" = "items") {
@@ -192,7 +239,19 @@ export class UnlockedStore {
     return openJson<StoredSecret>(this.k, this.readItemFile(id).secret, aad(this.vaultId, "secret", id));
   }
 
-  write(id: string | null, meta: Omit<StoredMeta, "updatedAt" | "hasPassword" | "hasTotp">, secret: StoredSecret): string {
+  write(id: string | null, meta: InputMeta, secret: StoredSecret): string {
+    return this.mutate(() => this.writeLocked(id, meta, secret));
+  }
+
+  update(id: string, edit: (meta: StoredMeta, secret: StoredSecret) => [InputMeta, StoredSecret]): void {
+    this.mutate(() => {
+      const current = this.readSnapshot(id);
+      if (!current) throw new Error("item not found");
+      this.writeLocked(id, ...edit(current.meta, current.secret));
+    });
+  }
+
+  private writeLocked(id: string | null, meta: InputMeta, secret: StoredSecret): string {
     const itemId = (id ?? randomUUID()).toLowerCase();
     const full: StoredMeta = { ...meta, hasPassword: !!secret.password, hasTotp: !!secret.totp, updatedAt: new Date().toISOString() };
     const file: ItemFile = {
@@ -208,13 +267,18 @@ export class UnlockedStore {
 
   /** Moves an item to trash/. It stays encrypted and can be restored by moving the file back. */
   trash(id: string): void {
-    renameSync(this.itemPath(id), this.itemPath(id, "trash"));
+    this.mutate(() => renameSync(this.itemPath(id), this.itemPath(id, "trash")));
     this.metaCache.delete(id.toLowerCase());
   }
 
   /** Permanently deletes an item file (CLI `remove --purge`). */
   purge(id: string): void {
-    unlinkSync(this.itemPath(id));
+    this.mutate(() => {
+      const path = this.itemPath(id);
+      // A purge must also remove the previous encrypted copy.
+      rmSync(join(this.dir, "rotation-backup", "items", id.toLowerCase() + ".json"), { force: true });
+      unlinkSync(path);
+    });
     this.metaCache.delete(id.toLowerCase());
   }
 
@@ -224,6 +288,15 @@ export class UnlockedStore {
    * part-way leaves either the old vault or the new one, never a mix.
    */
   async changePassword(newPassword: string, kdf: Partial<Pick<KdfParams, "t" | "m" | "p">> = {}): Promise<void> {
+    const release = this.acquireWriter();
+    try {
+      await this.rotateLocked(newPassword, kdf);
+    } finally {
+      release();
+    }
+  }
+
+  private async rotateLocked(newPassword: string, kdf: Partial<Pick<KdfParams, "t" | "m" | "p">>): Promise<void> {
     const params = newKdfParams({ t: this.kdf.t, m: this.kdf.m, p: this.kdf.p, ...kdf });
     checkKdfParams(params);
     const newKey = await deriveKey(newPassword, params);
@@ -248,6 +321,14 @@ export class UnlockedStore {
       const header: Header = { format: FORMAT, version: VERSION, vault_id: this.vaultId, kdf: params, check: sealJson(newKey, CHECK_PLAINTEXT, aad(this.vaultId, "check")) };
       writeAtomic(join(staging, "vault.json"), JSON.stringify(header, null, 2) + "\n");
       if (process.platform !== "win32") chmodSync(staging, 0o700);
+      // One recovery snapshot, always encrypted with the NEW key. The next
+      // rotation replaces it rather than retaining data under obsolete keys.
+      const backup = join(staging, "rotation-backup");
+      mkdirSync(backup, { mode: 0o700 });
+      copyFileSync(join(staging, "vault.json"), join(backup, "vault.json"));
+      for (const where of ["items", "trash"]) {
+        cpSync(join(staging, where), join(backup, where), { recursive: true });
+      }
       renameSync(this.dir, old);
       try {
         renameSync(staging, this.dir);
@@ -261,11 +342,11 @@ export class UnlockedStore {
       rmSync(staging, { recursive: true, force: true });
       throw e;
     }
-    rmSync(old, { recursive: true, force: true });
     this.key.fill(0);
     this.key = newKey;
     this.kdf = params;
     this.metaCache.clear();
+    rmSync(old, { recursive: true, force: true });
   }
 
   wipe(): void {

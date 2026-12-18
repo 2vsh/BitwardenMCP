@@ -19,7 +19,7 @@ export interface Grant {
   requestId: string;
   /** Item names, for listing grants to the human. */
   labels: string[];
-  /** Remote mode: the identity the grant was made for. A grant only covers requests from the same owner. */
+  /** Remote mode: the OAuth grant the approval was made for. A grant only covers requests from the same owner. */
   owner?: string;
 }
 

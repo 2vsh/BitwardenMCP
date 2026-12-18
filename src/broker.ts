@@ -111,7 +111,7 @@ export class Broker {
       request_id: requestId,
       tool: "search_logins",
       event: "released",
-      detail: `query=${JSON.stringify(args.query ?? null)} domain=${JSON.stringify(domain)} results=${results.length}`,
+      result_count: results.length,
     });
     return { results, truncated: visible.length > max };
   }
@@ -122,7 +122,7 @@ export class Broker {
     for (const id of unique) {
       const s = UUID_RE.test(id) ? await this.vault.getSummary(id) : null;
       if (!s || !this.engine.isVisible(s)) {
-        this.audit.write({ request_id: requestId, tool, event: "denied", reasons: [`unknown or out-of-scope item ${id}`] });
+        this.audit.write({ request_id: requestId, tool, event: "denied" });
         throw new DeniedError(`item ${id} not found or not in any allowed scope`, requestId);
       }
       items.push(s);
@@ -139,7 +139,7 @@ export class Broker {
     agentReason: string,
     extra: { fields?: string[]; changes?: Record<string, string> } = {},
   ): Promise<{ via: string; commitGrant?: () => void }> {
-    const auditItems = items.map((i) => ({ id: i.id, name: i.name, scope: decision.scopes[i.id] }));
+    const auditItems = items.map((i) => ({ id: i.id, scope: decision.scopes[i.id] }));
     this.audit.write({
       request_id: requestId,
       tool,
@@ -147,8 +147,6 @@ export class Broker {
       items: auditItems,
       fields: extra.fields,
       outcome: decision.outcome,
-      reasons: decision.reasons,
-      agent_reason: agentReason,
     });
     if (decision.outcome === "deny") {
       throw new DeniedError(`denied by policy: ${decision.reasons.join("; ")}`, requestId);
@@ -192,7 +190,7 @@ export class Broker {
       tool,
       event: result.approved ? "approved" : "denied",
       approver: result.via,
-      detail: grantMinutes !== undefined ? `approved for ${grantMinutes} minutes for the same items and fields` : result.note,
+      detail: grantMinutes !== undefined ? `approved for ${grantMinutes} minutes for the same items and fields` : undefined,
     });
     if (!result.approved) throw new DeniedError(`the user did not approve this request (${result.note ?? result.via})`, requestId);
     if (grantMinutes === undefined) return { via: result.via };
@@ -235,7 +233,7 @@ export class Broker {
   async requestCredentials(args: { item_ids: string[]; fields: SecretField[]; reason: string }) {
     const requestId = randomUUID();
     const tool = "request_credentials";
-    this.audit.write({ request_id: requestId, tool, event: "requested", fields: args.fields, agent_reason: args.reason, detail: `item_ids=${args.item_ids.join(",")}` });
+    this.audit.write({ request_id: requestId, tool, event: "requested", fields: args.fields });
     const items = await this.resolveItems(args.item_ids, requestId, tool);
     const fields = [...new Set(args.fields)];
     const decision = this.engine.evaluateRead(items, fields);
@@ -264,7 +262,7 @@ export class Broker {
       }
       out.push(entry);
     }
-    this.audit.write({ request_id: requestId, tool, event: "released", items: items.map((i) => ({ id: i.id, name: i.name })), fields, approver: via });
+    this.audit.write({ request_id: requestId, tool, event: "released", items: items.map((i) => ({ id: i.id })), fields, approver: via });
     commitGrant?.();
     return { request_id: requestId, approved_by: via, items: out };
   }
@@ -272,7 +270,7 @@ export class Broker {
   async getTotp(args: { item_id: string; reason: string }) {
     const requestId = randomUUID();
     const tool = "get_totp";
-    this.audit.write({ request_id: requestId, tool, event: "requested", fields: ["totp"], agent_reason: args.reason, detail: `item_id=${args.item_id}` });
+    this.audit.write({ request_id: requestId, tool, event: "requested", fields: ["totp"] });
     const [item] = await this.resolveItems([args.item_id], requestId, tool);
     const decision = this.engine.evaluateRead([item], ["totp"]);
     // Check the policy first, so a scope that doesn't allow TOTP doesn't reveal whether the login has one.
@@ -292,7 +290,7 @@ export class Broker {
     const full = await this.approvedItem(item, requestId, tool);
     const code = full.totpSeed ? this.approvedCode(full.totpSeed, requestId) : null;
     if (!code) throw new DeniedError("could not generate a TOTP code", requestId);
-    this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: item.id, name: item.name }], fields: ["totp"], approver: via });
+    this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: item.id }], fields: ["totp"], approver: via });
     commitGrant?.();
     return { request_id: requestId, approved_by: via, id: item.id, name: item.name, code: code.code, expires_in_seconds: code.expiresIn };
   }
@@ -364,7 +362,7 @@ export class Broker {
   async createLogin(args: Omit<NewLogin, "folderId"> & { folder?: string | null; reason: string }) {
     const requestId = randomUUID();
     const tool = "create_login";
-    this.audit.write({ request_id: requestId, tool, event: "requested", agent_reason: args.reason, detail: `name=${JSON.stringify(args.name)}` });
+    this.audit.write({ request_id: requestId, tool, event: "requested" });
     const folderId = await this.folderIdByName(args.folder, requestId);
     const draft: ItemSummary = {
       id: "(new)",
@@ -381,14 +379,14 @@ export class Broker {
     };
     const via = await this.write("create", tool, "Create login", draft, null, args.reason, Broker.redact(args), requestId);
     const created = await this.vault.create({ ...args, folderId: folderId ?? null });
-    this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: created.id, name: created.name }], approver: via });
+    this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: created.id }], approver: via });
     return { request_id: requestId, approved_by: via, id: created.id, name: created.name };
   }
 
   async updateLogin(args: { item_id: string; changes: LoginPatch & { folder?: string | null }; reason: string }) {
     const requestId = randomUUID();
     const tool = "update_login";
-    this.audit.write({ request_id: requestId, tool, event: "requested", agent_reason: args.reason, detail: `item_id=${args.item_id} fields=${Object.keys(args.changes).join(",")}` });
+    this.audit.write({ request_id: requestId, tool, event: "requested" });
     const [item] = await this.resolveItems([args.item_id], requestId, tool);
     const { folder, folderId: _ignored, ...rest } = args.changes;
     const patch: LoginPatch = { ...rest };
@@ -404,18 +402,18 @@ export class Broker {
     };
     const via = await this.write("edit", tool, "Edit login", item, after, args.reason, Broker.redact({ ...rest, folder }), requestId);
     const updated = await this.vault.update(item.id, patch);
-    this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: updated.id, name: updated.name }], approver: via });
+    this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: updated.id }], approver: via });
     return { request_id: requestId, approved_by: via, id: updated.id, name: updated.name };
   }
 
   async deleteLogin(args: { item_id: string; reason: string }) {
     const requestId = randomUUID();
     const tool = "delete_login";
-    this.audit.write({ request_id: requestId, tool, event: "requested", agent_reason: args.reason, detail: `item_id=${args.item_id}` });
+    this.audit.write({ request_id: requestId, tool, event: "requested" });
     const [item] = await this.resolveItems([args.item_id], requestId, tool);
     const via = await this.write("delete", tool, "Delete login (moves to trash)", item, null, args.reason, {}, requestId);
     await this.vault.delete(item.id);
-    this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: item.id, name: item.name }], approver: via });
+    this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: item.id }], approver: via });
     return { request_id: requestId, approved_by: via, deleted: item.id, note: "moved to Bitwarden trash; restorable for 30 days" };
   }
 }

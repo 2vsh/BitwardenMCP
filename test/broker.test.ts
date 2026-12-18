@@ -133,10 +133,11 @@ describe("broker", () => {
     const dir = mkdtempSync(join(tmpdir(), "bwmcp-"));
     const path = join(dir, "audit.jsonl");
     const { broker } = setup({ auditPath: path });
-    await broker.requestCredentials({ item_ids: [IDS.github], fields: ["password", "totp"], reason: "log in" });
-    await broker.createLogin({ name: "New", password: "another-secret", folder: "Dev", uris: ["https://vercel.com"], reason: "create" });
+    await broker.search({ query: "PRIVATE query", domain: "private-domain.invalid" });
+    await broker.requestCredentials({ item_ids: [IDS.github], fields: ["password", "totp"], reason: "PRIVATE reason" });
+    await broker.createLogin({ name: "PRIVATE login", password: "another-secret", folder: "Dev", uris: ["https://vercel.com"], reason: "create" });
     const text = readFileSync(path, "utf8");
-    expect(text).not.toMatch(/demo-github-pw|another-secret|JBSWY3DPEHPK3PXP/);
+    expect(text).not.toMatch(/demo-github-pw|another-secret|JBSWY3DPEHPK3PXP|PRIVATE|private-domain/);
     expect(verifyAuditLog(path).ok).toBe(true);
     const lines = text.trim().split("\n");
     const tampered = JSON.parse(lines[1]);

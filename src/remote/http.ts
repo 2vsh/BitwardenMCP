@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Server as HttpServer } from "node:http";
 import { BlockList, isIP, type AddressInfo } from "node:net";
 import express, { type NextFunction, type Request, type Response } from "express";
@@ -29,7 +29,7 @@ export interface RemoteServerOptions {
   channels: Partial<Record<string, ApprovalChannel>>;
   /** Phone push channels asked alongside the primary channel (policy.approval.push). */
   alsoNotify?: ApprovalChannel[];
-  /** Shared timed-approval store; each identity gets its own view of it. */
+  /** Shared timed-approval store; each OAuth grant gets its own view of it. */
   grants?: GrantStore;
   version: string;
   log?: (msg: string) => void;
@@ -90,18 +90,22 @@ export function createRemoteApp(opts: RemoteServerOptions) {
 
   // One engine per identity, shared by all of its sessions, so rate limits hold across reconnects.
   const grants = opts.grants ?? new GrantStore();
-  const perIdentity = new Map<string, { identity: IdentityConfig; policy: Policy; engine: PolicyEngine; grants: GrantStore }>();
+  const perIdentity = new Map<string, { identity: IdentityConfig; policy: Policy; engine: PolicyEngine }>();
   for (const identity of identities) {
     const policy = policyForIdentity(opts.policy, identity);
-    perIdentity.set(identity.name, { identity, policy, engine: new PolicyEngine(policy), grants: grants.forOwner(identity.name) });
+    perIdentity.set(identity.name, { identity, policy, engine: new PolicyEngine(policy) });
   }
 
   const provider = new OwnerOAuthProvider({
     issuer,
     resource,
+    // Bind consent to the parsed policy. Conservative invalidation includes changes to
+    // ordered scope rules, identities, vault selection and the owner passphrase.
+    policyFingerprint: createHash("sha256").update(JSON.stringify(opts.policy)).digest("hex"),
     ownerPassphraseHash: remote.owner_passphrase_hash,
     statePath: expandHome(remote.state_path),
     identities,
+    policyForConsent: (name) => perIdentity.get(name)!.policy,
     allowedRedirectUris: remote.allowed_redirect_uris,
     accessTokenTtlSeconds: remote.access_token_ttl_seconds,
     refreshTokenTtlDays: remote.refresh_token_ttl_days,
@@ -224,7 +228,7 @@ export function createRemoteApp(opts: RemoteServerOptions) {
 
     const server = new McpServer({ name: "bitwarden-mcp", version: opts.version }, { capabilities: { tools: {} } });
     const actor = { identity: identityName, client_id: auth.clientId, client_name: auth.extra?.clientName as string | undefined };
-    registerTools(server, new Broker(entry.policy, opts.vault, router, withActor(opts.audit, actor), entry.engine, entry.grants), opts.session);
+    registerTools(server, new Broker(entry.policy, opts.vault, router, withActor(opts.audit, actor), entry.engine, grants.forOwner(grantId)), opts.session);
 
     const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),

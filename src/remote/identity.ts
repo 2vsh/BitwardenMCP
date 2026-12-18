@@ -2,9 +2,10 @@ import type { IdentityConfig, Policy } from "../config.js";
 
 export const DEFAULT_IDENTITY: IdentityConfig = {
   name: "owner",
-  description: "Every scope in the policy",
-  force_manual: false,
-  allow_writes: true,
+  description: "No scopes configured",
+  scopes: [],
+  force_manual: true,
+  allow_writes: false,
 };
 
 export function identitiesOf(policy: Policy): IdentityConfig[] {

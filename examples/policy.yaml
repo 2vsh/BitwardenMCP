@@ -46,7 +46,7 @@ approval:
     durations_minutes: [15, 60]
 
 audit:
-  path: ~/.bitwarden-mcp/audit.jsonl   # append-only, hash-chained, never contains secrets
+  path: ~/.bitwarden-mcp/audit.jsonl   # hash-chained, rotates at 4 MiB, one previous file
 
 limits:
   max_items_per_request: 1        # more than this in one request => manual approval (bulk rule)
@@ -118,7 +118,7 @@ scopes:
 #   # allowed_redirect_uris: [https://claude.ai/api/mcp/auth_callback, http://localhost/callback, http://127.0.0.1/callback]
 #   # Optional: only accept MCP calls from Anthropic (claude.ai) and your own IPs.
 #   # allowed_client_ips: [160.79.104.0/21]
-#   # Who a connection acts as; you pick one on the consent page. Omit for one "owner" identity with every scope.
+#   # Who a connection acts as; you pick one on the consent page. Omit for one "owner" identity with no scopes.
 #   identities:
 #     - name: claude-web
 #       description: Claude on web and phone, dev accounts only

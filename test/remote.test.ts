@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { GrantStore } from "../src/approval/grants.js";
 import { hashPin } from "../src/approval/pin.js";
 import { StaticChannel } from "../src/approval/types.js";
@@ -15,7 +15,7 @@ import type { AuditEvent } from "../src/audit/log.js";
 import { parsePolicy } from "../src/config.js";
 import { demoVault } from "../src/demo.js";
 import { createRemoteApp } from "../src/remote/http.js";
-import { policyForIdentity } from "../src/remote/identity.js";
+import { identitiesOf, policyForIdentity } from "../src/remote/identity.js";
 import { revokeAllGrants } from "../src/remote/oauth.js";
 import { examplePolicyText, IDS } from "./helpers.js";
 
@@ -78,11 +78,11 @@ describe("remote mode (Streamable HTTP + OAuth 2.1)", () => {
   });
   afterAll(async () => close?.());
 
-  async function register(redirect = REDIRECT) {
+  async function register(redirect = REDIRECT, metadata: Record<string, unknown> = {}) {
     const r = await fetch(`${base}/register`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ client_name: "Test client", redirect_uris: [redirect], token_endpoint_auth_method: "none" }),
+      body: JSON.stringify({ client_name: "Test client", redirect_uris: [redirect], token_endpoint_auth_method: "none", ...metadata }),
     });
     return { status: r.status, body: (await r.json()) as { client_id: string; error?: string } };
   }
@@ -122,9 +122,9 @@ describe("remote mode (Streamable HTTP + OAuth 2.1)", () => {
   }
 
   async function connectFlow(identity: string) {
-    const { body: client } = await register();
+    const { body: client } = await register(REDIRECT, { grant_types: ["authorization_code", "refresh_token"] });
     const { verifier, challenge } = pkce();
-    const { pending } = await startAuthorize(client.client_id, challenge);
+    const { pending } = await startAuthorize(client.client_id, challenge, { scope: "bitwarden offline_access" });
     const res = await consent(pending!, PASS, identity);
     const code = new URL(res.headers.get("location")!).searchParams.get("code")!;
     const { body } = await exchange(client.client_id, code, verifier);
@@ -303,6 +303,31 @@ describe("remote mode (Streamable HTTP + OAuth 2.1)", () => {
     }
   });
 
+  it("isolates timed approvals for two clients with the same identity", async () => {
+    const a = await mcpClient((await connectFlow("full")).tokens.access_token);
+    const b = await mcpClient((await connectFlow("full")).tokens.access_token);
+    const args = { name: "request_credentials", arguments: { item_ids: [IDS.staging], fields: ["password"], reason: "test" } };
+    const prompt = vi.spyOn(web, "request").mockResolvedValueOnce({ approved: true, via: "web", grantMinutes: 15 });
+    try {
+      expect(text(await a.client.callTool(args))).toContain("demo-staging-pw");
+      expect(text(await a.client.callTool(args))).toContain("demo-staging-pw");
+      expect(prompt).toHaveBeenCalledTimes(1);
+      expect((await b.client.callTool(args)).isError).toBe(true);
+      expect(prompt).toHaveBeenCalledTimes(2);
+    } finally {
+      prompt.mockRestore();
+      await Promise.all([a.client.close(), b.client.close()]);
+    }
+  });
+
+  it("invalidates existing grants when scope permissions expand", async () => {
+    const { tokens } = await connectFlow("dev-only");
+    const policy = parsePolicy(remotePolicy(Number(new URL(base).port), statePath).replace("only\n      scopes: [dev-tools]", "only\n      scopes: [dev-tools, staging]"));
+    createRemoteApp({ policy, vault: demoVault(), audit: { write: () => {} }, channels: {}, version: "test" });
+    expect(JSON.parse(readFileSync(statePath, "utf8")).grants).toEqual({});
+    await expect(remote.provider.verifyAccessToken(tokens.access_token)).rejects.toThrow();
+  });
+
   it("binds a session to the grant that opened it", async () => {
     const a = await connectFlow("full");
     const b = await connectFlow("full");
@@ -320,6 +345,41 @@ describe("remote mode (Streamable HTTP + OAuth 2.1)", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
     expect(r.status).toBe(404);
+  });
+
+  // Exercise the same registration logic without exhausting the shared HTTP rate limit.
+  function scopeClient(metadata: { grant_types?: string[]; scope?: string }) {
+    const client = { client_id: randomUUID(), redirect_uris: [REDIRECT], token_endpoint_auth_method: "none", ...metadata };
+    return remote.provider.clientsStore.registerClient!(client);
+  }
+
+  it("does not issue a refresh token without offline consent", async () => {
+    const c = await scopeClient({ grant_types: ["authorization_code", "refresh_token"] });
+    const { verifier, challenge } = pkce();
+    const { pending, html } = await startAuthorize(c.client_id, challenge, { scope: "bitwarden" });
+    expect(html).toContain("No automatic renewal.");
+    expect(html).toContain("independent, self-hosted");
+    expect(html).toContain("Never enter your Bitwarden master password");
+    expect(html).toContain("Reads —");
+    expect(html).toContain("Writes —");
+    const res = await consent(pending!, PASS, "dev-only");
+    const code = new URL(res.headers.get("location")!).searchParams.get("code")!;
+    const { body } = await exchange(c.client_id, code, verifier);
+    expect(body.scope).toBe("bitwarden");
+    expect(body.refresh_token).toBeUndefined();
+    expect((await remote.provider.verifyAccessToken(body.access_token)).clientId).toBe(c.client_id);
+    const renewable = await startAuthorize(c.client_id, challenge, { scope: "bitwarden offline_access" });
+    expect(renewable.html).toContain("30 days (offline_access)");
+  });
+
+  it("requires both registration and authorization to allow renewal", async () => {
+    for (const metadata of [{}, { grant_types: ["authorization_code"] }, { grant_types: ["authorization_code", "refresh_token"], scope: "bitwarden" }]) {
+      const c = await scopeClient(metadata);
+      for (const scope of ["bitwarden offline_access", "unknown", "offline_access"]) {
+        const { r } = await startAuthorize(c.client_id, pkce().challenge, { scope });
+        expect(new URL(r.headers.get("location")!).searchParams.get("error")).toBe("invalid_scope");
+      }
+    }
   });
 
   it("rotates refresh tokens and revokes the grant when an old one is reused", async () => {
@@ -413,6 +473,14 @@ describe("remote config", () => {
     expect(a.find([IDS.staging], ["password"])).toBeNull();
   });
 
+  it("starts with no permissions when identities are omitted or explicitly empty in scope", () => {
+    const policy = parsePolicy(examplePolicyText);
+    const named = parsePolicy(remotePolicy(8877, "/tmp/oauth.json").replace("only\n      scopes: [dev-tools]", "only\n      scopes: []"));
+    for (const id of [identitiesOf(policy)[0], identitiesOf(named)[0]]) {
+      expect(policyForIdentity(policy, id).scopes.every(s => s.approval === "deny" && s.writes.create === "deny")).toBe(true);
+    }
+  });
+
   it("identity filtering keeps scope order, so excluded scopes can't let items fall through", () => {
     const policy = parsePolicy(examplePolicyText);
     const p = policyForIdentity(policy, { name: "x", scopes: ["staging"], force_manual: true, allow_writes: false });
@@ -432,7 +500,7 @@ describe("remote mode hardening", () => {
     if (publicUrl) text = text.replace(`public_url: http://127.0.0.1:${port}`, `public_url: ${publicUrl(port)}`);
     const remote = createRemoteApp({ policy: parsePolicy(text), vault: demoVault(), audit: { write: () => {} }, channels: {}, version: "test" });
     const l = await remote.listen();
-    return { base: `http://127.0.0.1:${port}`, statePath, remote, close: l.close };
+    return { base: `http://127.0.0.1:${port}`, statePath, remote, close: l.close, fingerprint: createHash("sha256").update(JSON.stringify(parsePolicy(text))).digest("hex") };
   }
   const reg = (base: string, body: unknown) =>
     fetch(`${base}/register`, { method: "POST", headers: { "content-type": "application/json" }, body: typeof body === "string" ? body : JSON.stringify(body) });
@@ -492,8 +560,8 @@ describe("remote mode hardening", () => {
       const r = await reg(s.base, { client_name: "old", redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" });
       const { client_id } = (await r.json()) as { client_id: string };
       const state = JSON.parse(readFileSync(s.statePath, "utf8"));
-      state.grants.g1 = { id: "g1", client_id, identity: "full", resource: `${s.base}/mcp`, created_at: 0, refresh_hash: "x", refresh_expires_at: 1, used_refresh_hashes: [] };
-      state.grants.g2 = { id: "g2", client_id, identity: "full", resource: `${s.base}/mcp`, created_at: 0, refresh_hash: "y", refresh_expires_at: Date.now() + 86_400_000, used_refresh_hashes: [] };
+      state.grants.g1 = { policy_fingerprint: s.fingerprint, id: "g1", client_id, identity: "full", resource: `${s.base}/mcp`, created_at: 0, refresh_hash: "x", refresh_expires_at: 1, used_refresh_hashes: [] };
+      state.grants.g2 = { policy_fingerprint: s.fingerprint, id: "g2", client_id, identity: "full", resource: `${s.base}/mcp`, created_at: 0, refresh_hash: "y", refresh_expires_at: Date.now() + 86_400_000, used_refresh_hashes: [] };
       writeFileSync(s.statePath, JSON.stringify(state));
       await new Promise((res) => setTimeout(res, 20));
       expect((await reg(s.base, { redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" })).status).toBe(201);

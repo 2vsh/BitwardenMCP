@@ -1,4 +1,4 @@
-import type { IdentityConfig } from "../config.js";
+import type { IdentityConfig, Policy } from "../config.js";
 
 const esc = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
@@ -23,10 +23,25 @@ export function renderConsentPage(o: {
   clientId: string;
   redirectUri: string;
   identities: IdentityConfig[];
+  policyForConsent: (name: string) => Policy;
+  accessSeconds: number;
+  refreshDays?: number;
   error?: string;
 }): string {
   const u = new URL(o.redirectUri);
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  // This page is public. Keep scope names, match criteria and item identifiers private.
+  const permissions = o.identities.map((i) => {
+    const policy = o.policyForConsent(i.name);
+    const rows = policy.scopes.flatMap((s) => {
+      const writes = Object.entries(s.writes).filter(([, v]) => v === "manual").map(([k]) => k);
+      if (s.approval === "deny" && !writes.length) return [];
+      const timed = s.approval === "manual" && s.allow_grants && policy.approval.grants.durations_minutes.length > 0;
+      const read = s.approval === "deny" ? "denied" : esc(s.fields.join(", ")) + " (" + s.approval + (timed ? ", timed approvals available" : "") + ")";
+      return [`<li>Reads — ${read}. Writes — ${writes.length ? esc(writes.join(", ")) + " (manual)" : "denied"}.</li>`];
+    });
+    return `<strong>${esc(i.name)}</strong>${rows.length ? "<ul>" + rows.join("") + "</ul>" : "<p>No vault permissions.</p>"}`;
+  }).join("");
   const options = o.identities
     .map((i) => `<option value="${esc(i.name)}">${esc(i.name)}${i.description ? ` — ${esc(i.description)}` : ""}</option>`)
     .join("");
@@ -34,7 +49,9 @@ export function renderConsentPage(o: {
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Approve connection · Bitwarden MCP</title><style nonce="${o.nonce}">${STYLE}</style></head>
 <body>
-<h1>🔐 Connect an app to your Bitwarden MCP?</h1>
+<h1>Connect an app to your Bitwarden MCP?</h1>
+<p>This is an independent, self-hosted MCP server. It is unaffiliated with Bitwarden.</p>
+<p class="warn">Use only this server’s owner passphrase. Never enter your Bitwarden master password here.</p>
 <div class="box">
   <div>App (self-reported name): <strong>${esc(o.clientName)}</strong></div>
   <div class="small">Client id: ${esc(o.clientId)}</div>
@@ -42,10 +59,12 @@ export function renderConsentPage(o: {
   ${
     loopback
       ? `<p class="warn">This is a local address. Only approve if you just started this connection yourself from an app on your own computer (for example Claude Code).</p>`
-      : `<p class="small">For Claude on the web, desktop or mobile this should be <strong>claude.ai</strong>.</p>`
+      : `<p class="small">Check that this address belongs to the app where you started the connection.</p>`
   }
 </div>
-<p>The app will be able to request logins and 2FA codes, limited by your policy and the identity you pick below. Requests that need approval will still ask you.</p>
+<p>Access tokens last up to ${o.accessSeconds} seconds. ${o.refreshDays ? `The app can renew access without another sign-in for up to ${o.refreshDays} days (offline_access).` : "No automatic renewal."}</p>
+<p>Permissions by identity, one row per allowed policy scope</p>
+${permissions}
 ${o.error ? `<p class="err">${esc(o.error)}</p>` : ""}
 <form method="post" action="/oauth/consent" autocomplete="off">
   <input type="hidden" name="pending" value="${esc(o.pendingId)}">

@@ -65,3 +65,30 @@ describe("audit log", () => {
     expect(statSync(p).mode & 0o777).toBe(0o600);
   });
 });
+
+describe("audit privacy and retention", () => {
+  it("persists structured metadata only", () => {
+    const path = tmpLog();
+    new AuditLog(path).write({
+      ...ev(1), detail: "PRIVATE detail", reasons: ["PRIVATE reason"],
+      actor: { identity: "owner", client_id: "app", client_name: "PRIVATE client" },
+      items: [{ id: "123", name: "PRIVATE login" }], fields: ["password", "PRIVATE field"],
+    });
+    const text = readFileSync(path, "utf8");
+    expect(text).not.toContain("PRIVATE");
+    expect(JSON.parse(text)).toMatchObject({ actor: { client_id: "app" }, items: [{ id: "123" }], fields: ["password"] });
+    expect(verifyAuditLog(path).ok).toBe(true);
+  });
+
+  it("keeps only one previous generation and restarts the hash chain", () => {
+    const path = tmpLog();
+    const log = new AuditLog(path, undefined, 1);
+    log.write(ev(1));
+    log.write(ev(2));
+    new AuditLog(path, undefined, 1).write(ev(3));
+    for (const [file, id] of [[path, "r3"], [path + ".previous", "r2"]]) {
+      expect(verifyAuditLog(file)).toMatchObject({ ok: true, entries: 1 });
+      expect(JSON.parse(readFileSync(file, "utf8")).request_id).toBe(id);
+    }
+  });
+});

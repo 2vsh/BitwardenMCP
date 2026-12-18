@@ -30,7 +30,7 @@ agent ──MCP──▶ tools ──▶ broker ──▶ policy engine ──�
 
   Timeouts, cancellations and errors are always treated as **deny**.
 - **"Approve for N minutes".** For read requests, the prompt also offers timed approvals (`approval.grants.durations_minutes`, default 15 min). A grant covers later reads of the same items and fields, or fewer, until it expires, so a login flow that needs several 2FA codes prompts you once. Grants never cover writes, items with master password re-prompt, or requests that hit a rate limit, and they live in memory only, so restarting the server revokes them. A scope can opt out with `allow_grants: false`.
-- **Audit log.** Each request, decision, approval and release is appended to `~/.bitwarden-mcp/audit.jsonl`. Each line contains the hash of the line before it, so `bitwarden-mcp verify-audit` can detect edits or deletions. A hash chain can't show entries cut off the end of the file (or a file rewritten wholesale), so `verify-audit` prints the last entry's hash: note it somewhere else now and then and compare. The server also checks the chain when it starts, and records a failure in the log. Secrets are never logged.
+- **Audit log.** Each request, decision, approval and release is appended to `~/.bitwarden-mcp/audit.jsonl`. Each line contains the hash of the line before it, so `bitwarden-mcp verify-audit` can detect edits or deletions. A hash chain can't show entries cut off the end of the file (or a file rewritten wholesale), so `verify-audit` prints the last entry's hash: note it somewhere else now and then and compare. The server also checks the chain when it starts, and records a failure in the log. The log keeps structured metadata such as request IDs, item IDs, scopes, field names, identity and client ID. New entries omit search terms, domains, login names, client display names, agent reasons and free-form notes. Existing entries remain unchanged until rotation. Each writer needs its own path. After reaching 4 MiB, the next write moves the file to the reserved suffix `.previous`, replacing the older generation, and starts a new hash chain. Verify each generation separately. Rotation limits size, not age.
 - **Locking.** The server starts locked and unlocks only when a request needs the vault. It locks again after `vault.idle_lock_minutes` without use (default 60, `0` = only on restart) and optionally after `vault.max_unlocked_minutes`. See [Unlocking and auto-lock](#unlocking-and-auto-lock).
 - **Vault access.** The server runs the official `bw` CLI with `execFile`, so no shell is involved. Item ids are checked to be UUIDs before they reach `bw get`, and raw CLI output is kept out of error messages. `bw serve` is never used.
 
@@ -46,7 +46,7 @@ agent ──MCP──▶ tools ──▶ broker ──▶ policy engine ──�
 | `vault_status` | Whether the vault is unlocked, and when it will auto-lock | none |
 | `lock_vault` | Lock the vault now | none |
 
-Each secret-bearing tool takes a `reason`. You see it in the approval prompt and it's recorded in the audit log.
+Each secret-bearing tool takes a `reason`. You see it in the approval prompt. The audit log omits it.
 
 ## Setup
 
@@ -192,9 +192,9 @@ How access is granted:
 
 1. Claude registers itself (dynamic client registration). Registering grants nothing.
 2. Your browser opens the server's **consent page**. It shows the app's name and, in large type, the host the access will be sent to (`claude.ai` for the hosted apps). You pick which **identity** the connection acts as and enter your **owner passphrase**.
-3. Claude gets an access token bound to this server's `/mcp` URL, plus a refresh token. Every tool call still goes through the policy and approvals as usual, now limited to that identity's scopes.
+3. Claude gets an access token bound to this server's `/mcp` URL, with no automatic renewal by default. For renewal, register both `authorization_code` and `refresh_token` and request `bitwarden offline_access` at authorization and in any registration scope. The consent page shows the renewal limit. Existing clients registered for `bitwarden` alone must re-register to enable renewal. Every tool call still goes through the policy and approvals as usual, now limited to that identity's scopes.
 
-**Identities** (`remote.identities`) map each OAuth connection to a slice of your policy: a list of scope names, `force_manual` (every credential or TOTP read needs fresh approval, with timed grants disabled) and `allow_writes`. Scopes an identity can't use act as `deny` for it, in place, so an item can't fall through to a later scope. Rate limits are kept per identity. The audit log records the identity and OAuth client on every entry.
+**Identities** (`remote.identities`) map each OAuth connection to a slice of your policy: a list of scope names, `force_manual` (every credential or TOTP read needs fresh approval, with timed grants disabled) and `allow_writes`. Scopes an identity can't use act as `deny` for it, in place, so an item can't fall through to a later scope. Rate limits are kept per identity. Timed approvals apply only to the OAuth grant that received them. Omitting the entire identities list now gives the default owner no scopes. For each named identity, specify an explicit scope list (use `scopes: []` to start with no access). Omitting the scope list on a named identity allows all scopes. Reconnect after upgrading or changing the policy. Previously issued grants are invalidated on startup. The audit log records the identity and OAuth client on every entry.
 
 **Remote approvals** require an independent channel. The server skips `elicitation` because the remote client controls its replies. Configure `web`, `telegram` or `ntfy` under `approval.channels`. You can also use `approval.push` to ask your phone in parallel. If no independent channel responds, the server denies the request. For a VPS, see [passkey setup](#approving-from-your-phone-public-mode-with-passkeys) and the second site in `examples/Caddyfile`.
 
@@ -239,6 +239,10 @@ scp -r ./agent-vault you@your-vps:~/.bitwarden-mcp/vault # only ciphertext leave
 ```
 
 Other commands: `vault list`, `vault add --name eBay --uri https://ebay.com --username me [--totp]`, `vault remove <id|name> [--purge]`, `vault passwd`. Run `bitwarden-mcp vault --help` for all options. Selectors (`--domain`, `--name GLOB`, `--folder`, `--all`) are combined with OR, and re-importing the same Bitwarden item updates it instead of adding a duplicate, so item ids in your policy stay valid.
+
+Use the same real vault path for every process. Writers take a sibling `<vault>.lock` directory and fail fast on contention. Retry after the writer finishes. After a crash, stop all writers before inspecting any `.old-*` or `.rekey-*` siblings and restoring a missing vault from a verified copy. Remove the empty lock directory only when no writer remains. Restart unlocked clients after changing the password.
+
+Each successful password rotation stores one encrypted snapshot under `<vault>/rotation-backup` using the **new** password. The next rotation replaces it. Purging an item removes its active copy from this snapshot too. To recover, stop all writers, copy the snapshot to a fresh private directory, and verify with `vault list --dir <copy>` before switching paths. Keep separate encrypted off-host backups for disk failure.
 
 Then point the policy at it:
 

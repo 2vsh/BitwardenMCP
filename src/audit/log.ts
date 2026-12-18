@@ -1,16 +1,16 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 
 export interface AuditEvent {
   request_id: string;
   tool: string;
   event: "requested" | "decided" | "approved" | "denied" | "released" | "error" | "unlocked" | "locked" | "unlock_failed";
-  items?: { id: string; name: string; scope?: string }[];
+  items?: { id: string; name?: string; scope?: string }[];
   fields?: string[];
   outcome?: string;
   reasons?: string[];
-  agent_reason?: string;
+  result_count?: number;
   approver?: string;
   detail?: string;
   /** Who made the request, in remote mode: the identity chosen at consent and the OAuth client. */
@@ -40,10 +40,26 @@ function hashRecord(r: Omit<AuditRecord, "hash">): string {
   return createHash("sha256").update(JSON.stringify(r)).digest("hex");
 }
 
+// Explicit projection keeps free text, including caller-controlled client names,
+// item names, reasons, error messages and approval notes, out of persisted records.
+function metadata(e: AuditEvent): AuditEvent {
+  return {
+    request_id: e.request_id,
+    tool: e.tool,
+    event: e.event,
+    actor: e.actor && { identity: e.actor.identity, client_id: e.actor.client_id },
+    fields: e.fields?.filter((f) => ["username", "password", "totp", "notes", "uri", "uris"].includes(f)),
+    outcome: e.outcome,
+    approver: e.approver,
+    result_count: e.result_count,
+    items: e.items?.map(({ id, scope }) => ({ id, scope })),
+  };
+}
+
 /**
- * Append-only JSONL audit log. Each line carries the hash of the previous line,
+ * Rotating JSONL audit log. Each line carries the hash of the previous line,
  * so deleting or editing a past entry breaks the chain (`bitwarden-mcp verify-audit`).
- * Secrets are never written here; callers pass ids, names, field names and reasons only.
+ * Each generation is independently verifiable. Use a separate path per writer.
  */
 export class AuditLog implements AuditSink {
   private seq = 0;
@@ -57,6 +73,7 @@ export class AuditLog implements AuditSink {
   constructor(
     private readonly path: string | null,
     warn?: (msg: string) => void,
+    private readonly maxBytes = 4 * 1024 * 1024,
   ) {
     if (!path) return;
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -92,7 +109,14 @@ export class AuditLog implements AuditSink {
       this.startupProblem = null;
       this.write({ request_id: "audit", tool: "audit", event: "error", detail: problem });
     }
-    const base = { seq: this.seq + 1, ts: new Date().toISOString(), ...e, prev: this.prev };
+    // Rotate before the next append. At most one record can cross the threshold.
+    if (this.path && existsSync(this.path) && statSync(this.path).size >= this.maxBytes) {
+      renameSync(this.path, this.path + ".previous");
+      this.seq = 0;
+      this.prev = GENESIS;
+      this.needsNewline = false;
+    }
+    const base = { seq: this.seq + 1, ts: new Date().toISOString(), ...metadata(e), prev: this.prev };
     const rec: AuditRecord = { ...base, hash: hashRecord(base) };
     if (this.path) {
       appendFileSync(this.path, (this.needsNewline ? "\n" : "") + JSON.stringify(rec) + "\n", { mode: 0o600 });

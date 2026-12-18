@@ -6,6 +6,7 @@ import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/serv
 import {
   InvalidClientMetadataError,
   InvalidGrantError,
+  InvalidScopeError,
   InvalidTargetError,
   InvalidTokenError,
 } from "@modelcontextprotocol/sdk/server/auth/errors.js";
@@ -15,10 +16,16 @@ import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import type { OAuthClientInformationFull, OAuthTokenRevocationRequest, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { verifyPin } from "../approval/pin.js";
 import type { AuditSink } from "../audit/log.js";
-import type { IdentityConfig } from "../config.js";
+import type { IdentityConfig, Policy } from "../config.js";
 import { renderConsentPage, renderMessagePage } from "./consentPage.js";
 
 export const OAUTH_SCOPE = "bitwarden";
+
+const OFFLINE_SCOPE = "offline_access";
+const RENEWABLE = OAUTH_SCOPE + " " + OFFLINE_SCOPE;
+function mayRefresh(client: OAuthClientInformationFull) {
+  return client.grant_types?.includes("refresh_token") && client.scope?.split(" ").includes(OFFLINE_SCOPE);
+}
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const token = (prefix: string) => `${prefix}_${randomBytes(32).toString("base64url")}`;
@@ -48,12 +55,13 @@ const MAX_CLIENT_NAME = 100;
 const MAX_REDIRECT_URIS = 5;
 
 interface Grant {
+  policy_fingerprint: string;
   id: string;
   client_id: string;
   identity: string;
   resource: string;
   created_at: number;
-  refresh_hash: string;
+  refresh_hash?: string;
   refresh_expires_at: number;
   /** Hashes of refresh tokens already rotated away. Presenting one again means it leaked: the grant is revoked. */
   used_refresh_hashes: string[];
@@ -81,6 +89,7 @@ interface AuthCode {
   identity: string;
   expiresAt: number;
   challengeIssued: boolean;
+  offline: boolean;
 }
 
 interface AccessToken {
@@ -92,6 +101,7 @@ interface AccessToken {
 }
 
 export interface OwnerOAuthOptions {
+  policyFingerprint: string;
   /** Issuer / public origin, e.g. https://bw.example.com */
   issuer: URL;
   /** The protected resource (the MCP endpoint URL). Tokens are bound to it. */
@@ -99,6 +109,7 @@ export interface OwnerOAuthOptions {
   ownerPassphraseHash: string;
   statePath: string;
   identities: IdentityConfig[];
+  policyForConsent: (name: string) => Policy;
   allowedRedirectUris: string[];
   accessTokenTtlSeconds: number;
   refreshTokenTtlDays: number;
@@ -147,6 +158,15 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     const parsed = JSON.parse(readFileSync(this.opts.statePath, "utf8")) as State;
     if (parsed.version !== 1) throw new Error(`unsupported OAuth state file version in ${this.opts.statePath}`);
     this.state = { version: 1, clients: parsed.clients ?? {}, grants: parsed.grants ?? {} };
+    // Persist revocations so reverting a policy cannot revive old or pre-upgrade grants.
+    let changed = false;
+    for (const [id, grant] of Object.entries(this.state.grants)) {
+      if (grant.policy_fingerprint !== this.opts.policyFingerprint) {
+        delete this.state.grants[id];
+        changed = true;
+      }
+    }
+    if (changed) this.save();
     this.stateMtime = statSync(this.opts.statePath).mtimeMs;
     if (process.platform !== "win32" && statSync(this.opts.statePath).mode & 0o077) {
       this.opts.log?.(`warning: ${this.opts.statePath} is readable by other users; chmod 600 it`);
@@ -198,7 +218,13 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
         throw new InvalidClientMetadataError(`redirect_uri ${uri} is not allowed by this server (see remote.allowed_redirect_uris)`);
       }
     }
-    const grantTypes = client.grant_types ?? ["authorization_code", "refresh_token"];
+    const grantTypes = client.grant_types ?? ["authorization_code"];
+    if (!grantTypes.includes("authorization_code")) throw new InvalidClientMetadataError("authorization_code is required");
+    const scopes = client.scope?.split(" ");
+    if (scopes && (!scopes.includes(OAUTH_SCOPE) || scopes.some((s) => s !== OAUTH_SCOPE && s !== OFFLINE_SCOPE))) {
+      throw new InvalidClientMetadataError("unsupported scope");
+    }
+    const renewable = grantTypes.includes("refresh_token") && (!scopes || scopes.includes(OFFLINE_SCOPE));
     if (grantTypes.some((g) => g !== "authorization_code" && g !== "refresh_token")) {
       throw new InvalidClientMetadataError("only authorization_code and refresh_token grants are supported");
     }
@@ -225,7 +251,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       token_endpoint_auth_method: client.token_endpoint_auth_method,
       grant_types: grantTypes,
       response_types: client.response_types,
-      scope: OAUTH_SCOPE,
+      scope: renewable ? RENEWABLE : OAUTH_SCOPE,
     };
     this.state.clients[stored.client_id] = stored;
     this.save();
@@ -272,6 +298,11 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       return;
     }
     this.checkResource(params.resource);
+    const requested = params.scopes?.length ? params.scopes : [OAUTH_SCOPE];
+    if (!client.grant_types?.includes("authorization_code") || !requested.includes(OAUTH_SCOPE) ||
+        requested.some((s) => s !== OAUTH_SCOPE && !(s === OFFLINE_SCOPE && mayRefresh(client)))) {
+      throw new InvalidScopeError("requested scope not allowed for this client");
+    }
     for (const [id, p] of this.pending) if (now() - p.createdAt > PENDING_TTL_MS) this.pending.delete(id);
     if (this.pending.size >= MAX_PENDING) {
       const oldest = [...this.pending.values()].sort((a, b) => a.createdAt - b.createdAt)[0];
@@ -301,6 +332,9 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
         clientId: p.client.client_id,
         redirectUri: p.params.redirectUri,
         identities: this.opts.identities,
+        policyForConsent: this.opts.policyForConsent,
+        accessSeconds: this.opts.accessTokenTtlSeconds,
+        refreshDays: p.params.scopes?.includes(OFFLINE_SCOPE) ? this.opts.refreshTokenTtlDays : undefined,
         error: this.locked(clientIp(res)) ? "Too many wrong passphrases. Approvals are locked for a few minutes." : error,
       }),
     );
@@ -314,7 +348,8 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       res.status(400).type("html").send(renderMessagePage("Request expired", "Start the connection again from your MCP client."));
       return;
     }
-    const actor = { identity: get("identity") || "-", client_id: p.client.client_id, client_name: p.client.client_name };
+    const identity = this.opts.identities.find((i) => i.name === get("identity"));
+    const actor = { identity: identity?.name ?? "-", client_id: p.client.client_id, client_name: p.client.client_name };
     const redirect = (params: Record<string, string>) => {
       const u = new URL(p.params.redirectUri);
       for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
@@ -333,7 +368,6 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       this.sendConsent(res, p);
       return;
     }
-    const identity = this.opts.identities.find((i) => i.name === get("identity"));
     if (!identity) {
       this.sendConsent(res, p, "Pick an identity for this connection.");
       return;
@@ -361,6 +395,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       identity: identity.name,
       expiresAt: now() + CODE_TTL_MS,
       challengeIssued: false,
+      offline: p.params.scopes?.includes(OFFLINE_SCOPE) ?? false,
     });
     this.opts.audit.write({
       request_id: randomUUID(),
@@ -407,15 +442,19 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     if (redirectUri !== undefined && redirectUri !== c.redirectUri) throw new InvalidGrantError("redirect_uri does not match the authorization request");
     this.checkResource(resource);
     this.reloadIfChanged();
-    const refresh = token("bwmcp_rt");
+    if (!client.grant_types?.includes("authorization_code") || (c.offline && !mayRefresh(client))) {
+      throw new InvalidGrantError("client registration no longer permits this grant");
+    }
+    const refresh = c.offline ? token("bwmcp_rt") : undefined;
     const grant: Grant = {
       id: randomUUID(),
       client_id: client.client_id,
       identity: c.identity,
+      policy_fingerprint: this.opts.policyFingerprint,
       resource: c.resource,
       created_at: now(),
-      refresh_hash: sha256(refresh),
-      refresh_expires_at: now() + this.opts.refreshTokenTtlDays * 86_400_000,
+      refresh_hash: refresh ? sha256(refresh) : undefined,
+      refresh_expires_at: now() + (refresh ? this.opts.refreshTokenTtlDays * 86_400_000 : this.opts.accessTokenTtlSeconds * 1000),
       used_refresh_hashes: [],
     };
     this.state.grants[grant.id] = grant;
@@ -423,22 +462,24 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     return this.issueAccess(grant, refresh);
   }
 
-  private issueAccess(grant: Grant, refresh: string): OAuthTokens {
+  private issueAccess(grant: Grant, refresh?: string): OAuthTokens {
     const access = token("bwmcp_at");
+    const issued = now();
+    const expiresAt = Math.min(grant.refresh_expires_at, issued + this.opts.accessTokenTtlSeconds * 1000);
     this.accessTokens.set(sha256(access), {
       grantId: grant.id,
       clientId: grant.client_id,
       identity: grant.identity,
       resource: grant.resource,
-      expiresAt: now() + this.opts.accessTokenTtlSeconds * 1000,
+      expiresAt,
     });
     for (const [h, t] of this.accessTokens) if (now() > t.expiresAt) this.accessTokens.delete(h);
     return {
       access_token: access,
       token_type: "Bearer",
-      expires_in: this.opts.accessTokenTtlSeconds,
+      expires_in: Math.ceil((expiresAt - issued) / 1000),
       refresh_token: refresh,
-      scope: OAUTH_SCOPE,
+      scope: refresh ? RENEWABLE : OAUTH_SCOPE,
     };
   }
 
@@ -452,7 +493,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     this.opts.log?.(`OAuth grant ${id} revoked: ${why}`);
   }
 
-  async exchangeRefreshToken(client: OAuthClientInformationFull, refreshToken: string, _scopes?: string[], resource?: URL): Promise<OAuthTokens> {
+  async exchangeRefreshToken(client: OAuthClientInformationFull, refreshToken: string, scopes?: string[], resource?: URL): Promise<OAuthTokens> {
     this.reloadIfChanged();
     const h = sha256(refreshToken);
     const grants = Object.values(this.state.grants);
@@ -463,14 +504,19 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     }
     const grant = grants.find((g) => g.refresh_hash === h);
     if (!grant || grant.client_id !== client.client_id) throw new InvalidGrantError("invalid refresh token");
-    if (now() > grant.refresh_expires_at) {
+    if (!mayRefresh(client)) throw new InvalidGrantError("client not registered for refresh");
+    if (scopes && (!scopes.includes(OAUTH_SCOPE) || scopes.some((s) => s !== OAUTH_SCOPE && s !== OFFLINE_SCOPE))) {
+      throw new InvalidScopeError("invalid refresh scope");
+    }
+    if (now() >= grant.refresh_expires_at) {
       this.revokeGrant(grant.id, "refresh token expired");
       throw new InvalidGrantError("refresh token expired");
     }
     this.checkResource(resource);
-    const refresh = token("bwmcp_rt");
-    grant.used_refresh_hashes = [...grant.used_refresh_hashes, grant.refresh_hash].slice(-USED_REFRESH_KEPT);
-    grant.refresh_hash = sha256(refresh);
+    const refresh = !scopes || scopes.includes(OFFLINE_SCOPE) ? token("bwmcp_rt") : undefined;
+    grant.used_refresh_hashes = [...grant.used_refresh_hashes, h].slice(-USED_REFRESH_KEPT);
+    grant.refresh_hash = refresh ? sha256(refresh) : undefined;
+    if (!refresh) grant.refresh_expires_at = Math.min(grant.refresh_expires_at, now() + this.opts.accessTokenTtlSeconds * 1000);
     for (const [k, t] of this.accessTokens) if (t.grantId === grant.id) this.accessTokens.delete(k);
     this.save();
     return this.issueAccess(grant, refresh);
