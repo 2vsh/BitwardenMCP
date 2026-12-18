@@ -175,6 +175,17 @@ export class UnlockedStore {
     return meta;
   }
 
+  /** Keep authorization metadata and secrets from the same revision even during an external edit. */
+  readSnapshot(id: string): { meta: StoredMeta; secret: StoredSecret } | null {
+    id = id.toLowerCase();
+    if (!this.has(id)) return null;
+    const file = this.readItemFile(id);
+    return {
+      meta: openJson<StoredMeta>(this.k, file.meta, aad(this.vaultId, "meta", id)),
+      secret: openJson<StoredSecret>(this.k, file.secret, aad(this.vaultId, "secret", id)),
+    };
+  }
+
   readSecret(id: string): StoredSecret | null {
     id = id.toLowerCase();
     if (!existsSync(this.itemPath(id))) return null;
@@ -222,12 +233,8 @@ export class UnlockedStore {
     try {
       for (const where of ["items", "trash"] as const) {
         mkdirSync(join(staging, where), { recursive: true, mode: 0o700 });
-        let names: string[] = [];
-        try {
-          names = readdirSync(join(this.dir, where));
-        } catch {
-          /* no dir */
-        }
+        // Both directories are required. A failed listing must abort before the original vault is replaced.
+        const names = readdirSync(join(this.dir, where));
         for (const n of names.filter((x) => x.endsWith(".json"))) {
           const id = n.slice(0, -5);
           if (!UUID_RE.test(id)) continue;

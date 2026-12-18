@@ -14,16 +14,16 @@ agent ──MCP──▶ tools ──▶ broker ──▶ policy engine ──�
 ```
 
 - **Scopes.** You define scopes in `policy.yaml` by folder, domain, item name, item id, organization or collection. Anything no scope matches doesn't exist as far as the agent can tell. Search hides it, and requesting its id gives the same "not found or not in any allowed scope" error as a made-up id.
-- **Least privilege per field.** Each scope lists the fields it grants (`username`, `password`, `totp`, `uris`, `notes`). `totp` always means the current 6-digit code. The TOTP secret is never returned.
-- **Search returns metadata only**: id, name, hostnames, scope, and which fields you can ask for. It doesn't include usernames unless you turn that on, and it never includes secrets.
+- **Least privilege per field.** Each scope lists the fields it grants (`username`, `password`, `totp`, `uris`, `notes`). `totp` returns only the current code. The server generates it from the same login it checked, using a Base32 seed or an `otpauth://` URI. CLI-only formats such as `steam://` are refused.
+- **Search returns metadata only**: id, name, hostnames, scope, and which fields you can ask for. Text searches match names and hostnames. Usernames are searchable and visible only when you enable `search.expose_usernames`. URL paths and query strings are excluded.
 - **Approval rules**
-  - A scope is `auto`, `manual` or `deny`.
+  - A scope is `auto`, `manual` or `deny`. Before releasing credentials or codes, the broker checks the login metadata again. If it changed during approval, request access again.
   - **Bulk rule:** a request for more items than `limits.max_items_per_request` (default 1) needs your approval, even in `auto` scopes. A request above `hard_max_items_per_request` is refused.
   - **Writes** (`create_login`, `update_login`, `delete_login`) always need approval. The config schema has no way to auto-approve them, and they can also be set to `deny` per scope. An edit can't move an item out of the allowed scopes or into a less restricted one (say, adding an auto-scope URL to a manual-scope login), and a new item has to land inside a scope. Agents can only put items in folders that `list_scopes` names, so they can't probe for folders you haven't exposed.
   - **Rate limits** per scope and globally. Going over them escalates to approval, or denies if you configure it that way.
   - Items you flagged with Bitwarden's **master password re-prompt** always need approval.
 - **Approval channels**, tried in order (`approval.channels`):
-  1. `elicitation`: an Approve/Deny prompt shown by your MCP client (e.g. Claude Code). The client draws it, so the model can't answer it.
+  1. `elicitation` shows an Approve/Deny prompt in a local stdio client such as Claude Code. Only enable this channel for a client you trust to ask you before it approves.
   2. `web`: a local page at `http://127.0.0.1:7391`, used when the client doesn't support prompts. The server opens it automatically. It's protected by a random per-run token, an HttpOnly SameSite cookie, a CSRF header, a Host-header check against DNS rebinding, a strict CSP, and an optional **approval PIN**. The PIN means a local process that finds the URL still can't approve anything. In **public mode** the same page is served over HTTPS behind a reverse proxy and you sign in, and approve, with a **passkey** (see [Approving from your phone](#approving-from-your-phone-public-mode-with-passkeys)).
 
   3. `ntfy` / `telegram`: **phone push**. List them under `approval.push` to have every approval also sent to your phone at the same time as the channel above; the first answer wins and the other prompt is withdrawn. Both work without any inbound connection to your machine. See [Phone approvals](#phone-approvals).
@@ -194,9 +194,9 @@ How access is granted:
 2. Your browser opens the server's **consent page**. It shows the app's name and, in large type, the host the access will be sent to (`claude.ai` for the hosted apps). You pick which **identity** the connection acts as and enter your **owner passphrase**.
 3. Claude gets an access token bound to this server's `/mcp` URL, plus a refresh token. Every tool call still goes through the policy and approvals as usual, now limited to that identity's scopes.
 
-**Identities** (`remote.identities`) map each OAuth connection to a slice of your policy: a list of scope names, `force_manual` (every read needs approval) and `allow_writes`. Scopes an identity can't use act as `deny` for it, in place, so an item can't fall through to a later scope. Rate limits are kept per identity. The audit log records the identity and OAuth client on every entry.
+**Identities** (`remote.identities`) map each OAuth connection to a slice of your policy: a list of scope names, `force_manual` (every credential or TOTP read needs fresh approval, with timed grants disabled) and `allow_writes`. Scopes an identity can't use act as `deny` for it, in place, so an item can't fall through to a later scope. Rate limits are kept per identity. The audit log records the identity and OAuth client on every entry.
 
-**Approvals** in remote mode use the in-chat prompt (MCP elicitation) first. If the client can't show it, the next channel in `approval.channels` is used. Configure **phone approvals** (`approval.push: [telegram]`, see below) so you can answer from anywhere: they're asked at the same time as the in-chat prompt. For the `web` channel on a VPS, run the approval page in public mode with passkeys (see [Approving from your phone](#approving-from-your-phone-public-mode-with-passkeys)); the second site in `examples/Caddyfile` covers it.
+**Remote approvals** require an independent channel. The server skips `elicitation` because the remote client controls its replies. Configure `web`, `telegram` or `ntfy` under `approval.channels`. You can also use `approval.push` to ask your phone in parallel. If no independent channel responds, the server denies the request. For a VPS, see [passkey setup](#approving-from-your-phone-public-mode-with-passkeys) and the second site in `examples/Caddyfile`.
 
 Hardening built in:
 
@@ -279,7 +279,7 @@ The file vault uses the same [unlocking and auto-lock](#unlocking-and-auto-lock)
 - Approved secrets enter the model's context. Scopes, field limits and the bulk rule exist to keep that exposure as small as possible.
 - An agent that controls your whole desktop could click the web approval page itself. Set a `pin_hash` to stop that, prefer the in-chat prompt, or use public mode with `per_approval` passkeys, which need your biometric or device PIN for each approval.
 - In public mode, `passkeys.json` holds only public keys, but anyone who can write it can add their own passkey. Keep it with `policy.yaml`, outside anything the agent can write.
-- Phone push sends what you're approving (item names, the agent's reason) to Telegram or your ntfy server. Secrets are never sent.
+- Detailed phone notifications can include item names, hostnames, scope names and the agent’s reason. Keep sensitive information out of those fields. The server hides proposed usernames, full URLs, notes, passwords and TOTP seeds in push messages. Set `include_details: false` for a minimal notification.
 - In remote mode the server holds an unlocked vault on a machine on the internet. Use a dedicated Unix user, the systemd hardening in `examples/bitwarden-mcp.service`, SSH keys only, and a firewall that exposes only 443 (and 80 for certificates).
 - While unlocked, the server process holds a key to the whole vault. The policy is what limits what reaches the agent, so anyone who can read this process's memory (root, or your user on a machine without ptrace protection) has the vault. Auto-lock shortens that window.
 - With `password_file`, anyone who can read that file has your master password. Prefer an encrypted systemd credential, and never put the file anywhere the agent can read.

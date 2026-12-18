@@ -5,6 +5,7 @@ import { AuditLog } from "../src/audit/log.js";
 import { Broker } from "../src/broker.js";
 import { parsePolicy } from "../src/config.js";
 import { demoVault } from "../src/demo.js";
+import { policyForIdentity } from "../src/remote/identity.js";
 import { IDS } from "./helpers.js";
 
 const POLICY = (extra = "") => `
@@ -51,6 +52,22 @@ function setup(answer: Partial<ApprovalResult> & { approved: boolean }, policyTe
 }
 
 describe("approve-for-N-minutes grants", () => {
+  it.each(["auto", "manual"])("requires fresh approval for force_manual identities in %s scopes", async (mode) => {
+    const base = parsePolicy(POLICY().replace("approval: manual", `approval: ${mode}`));
+    const policy = policyForIdentity(base, { name: "restricted", force_manual: true, allow_writes: false });
+    const channel = new Scripted({ approved: true, grantMinutes: 15 });
+    const grants = new GrantStore().forOwner("restricted");
+    grants.add({ itemIds: [IDS.github], fields: ["totp"], minutes: 15, via: "phone", requestId: "old" });
+    const broker = new Broker(policy, demoVault(), new ApprovalRouter([channel], 1000), new AuditLog(null), undefined, grants);
+
+    await broker.getTotp({ item_id: IDS.github, reason: "2FA" });
+    await broker.requestCredentials({ item_ids: [IDS.github], fields: ["password"], reason: "login" });
+    expect(channel.seen).toHaveLength(2);
+    expect(channel.seen.every((r) => r.grantOptions === undefined)).toBe(true);
+    expect(grants.active().map((g) => g.requestId)).toEqual(["old"]);
+    expect(base.approval.grants.durations_minutes).toEqual([15, 60]);
+  });
+
   it("lets repeated 2FA lookups through without prompting again", async () => {
     const { broker, channel } = setup({ approved: true, grantMinutes: 15 });
     const first = await broker.getTotp({ item_id: IDS.github, reason: "2FA prompt" });

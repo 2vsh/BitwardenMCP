@@ -186,6 +186,26 @@ afterEach(async () => {
 
 const CHAT = 4242;
 
+it("keeps proposed values out of detailed ntfy and Telegram messages and edits", async () => {
+  const ntfy = fakeNtfy();
+  const telegram = fakeTelegram();
+  tg = new TelegramChannel({ token: "T", chatId: CHAT, includeDetails: true, fetch: telegram.fetch });
+  const changes = { username: "private-user", notes: "private-note", uris: "https://github.com/private-path?token=private-token" };
+  const request = { ...req("edit"), action: "Edit login", tool: "update_login", fields: undefined, changes: { ...changes } };
+  const pending = [new NtfyChannel(ntfyOpts(ntfy.fetch)).request(request, 5000), tg.request(request, 5000)];
+  await tick();
+  await ntfy.press(/Deny/);
+  telegram.press(CHAT, CHAT, telegram.button(/Deny/));
+  await Promise.all(pending);
+  await tick();
+  for (const text of [ntfy.topics.get("requests-topic-0123456789")![0].message, telegram.sent[0].text, telegram.edits[0].text]) {
+    expect(text).toContain("GitHub");
+    expect(text).not.toMatch(/private-|https:/);
+    for (const key of Object.keys(changes)) expect(text).toContain(key);
+  }
+  expect(request.changes).toEqual(changes);
+});
+
 describe("telegram channel", () => {
   it("approves when the allowed user presses Approve, and edits the message", async () => {
     const s = fakeTelegram();

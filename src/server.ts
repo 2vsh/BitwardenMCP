@@ -78,8 +78,8 @@ export function registerTools(server: McpServer, broker: Broker, session?: Vault
       description:
         "Find logins you are allowed to request, by name/text or by website domain. Returns ids and metadata only, never secrets. Use the id with request_credentials or get_totp." + UNTRUSTED_NOTE,
       inputSchema: {
-        query: z.string().min(1).max(200).optional().describe("Text to match against item names and URLs"),
-        domain: z.string().min(1).max(253).optional().describe("Website domain or URL, e.g. github.com"),
+        query: z.string().min(1).max(200).optional().describe("Text to match against item names, hostnames and visible usernames"),
+        domain: z.string().min(1).max(253).optional().describe("Website domain or URL, e.g. github.com. Matches the host and its subdomains, ignoring paths and query strings."),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },

@@ -112,11 +112,11 @@ export class FileVaultBackend implements VaultBackend, Lockable {
   }
 
   async getItem(id: string): Promise<LoginItem | null> {
-    const sum = await this.getSummary(id);
-    if (!sum) return null;
-    const sec = this.s.readSecret(sum.id);
-    if (!sec) return null;
-    return { ...sum, password: sec.password, notes: sec.notes, totpSeed: sec.totp };
+    if (!UUID_RE.test(id)) return null;
+    const snapshot = this.s.readSnapshot(id);
+    if (!snapshot) return null;
+    const { meta, secret } = snapshot;
+    return { ...this.summary(id.toLowerCase(), meta), password: secret.password, notes: secret.notes, totpSeed: secret.totp };
   }
 
   async getTotp(id: string): Promise<TotpCode | null> {

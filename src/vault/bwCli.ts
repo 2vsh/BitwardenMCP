@@ -198,6 +198,8 @@ export class BwCliBackend implements VaultBackend {
   async getItem(id: string): Promise<LoginItem | null> {
     const item = await this.rawItem(id);
     if (!item) return null;
+    // Recheck folder membership after approval, including folder renames.
+    this.folderCache = null;
     return {
       ...(await this.toSummary(item)),
       password: item.login?.password ?? null,

@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { AuditSink } from "./audit/log.js";
 import { GrantStore } from "./approval/grants.js";
 import type { ApprovalRequest, ApprovalRouter } from "./approval/types.js";
 import type { Policy, ScopeConfig } from "./config.js";
 import { PolicyEngine, type Decision, type WriteOp } from "./policy/engine.js";
+import { generateTotp } from "./vault/totp.js";
 import { hostnameOf, UUID_RE, type ItemSummary, type LoginPatch, type NewLogin, type SecretField, type VaultBackend } from "./vault/types.js";
 
 /** Thrown when a request is refused. The message is safe to show the agent. */
@@ -77,16 +79,20 @@ export class Broker {
   async search(args: { query?: string; domain?: string }) {
     const requestId = randomUUID();
     if (!args.query && !args.domain) throw new DeniedError("provide a query or a domain to search for", requestId);
-    const raw = await this.vault.search({ query: args.query, url: args.domain });
-    // Backends also match the query against fields the agent may not see (the bw CLI and the file vault
-    // match usernames), which would turn search into an oracle: "does any login's username contain 'jo'?"
-    // Only keep results the query matches through fields that are shown.
+    const domain = args.domain ? hostnameOf(args.domain) : null;
+    if (args.domain && !domain) throw new DeniedError("provide a valid domain or URL", requestId);
+    // Use text search only to narrow candidates. Backend URL matching can depend on private
+    // paths or query parameters. Both filters must match metadata shown in the results.
+    const raw = await this.vault.search({ query: args.query ?? domain ?? undefined });
     const q = args.query?.toLowerCase();
-    const shownMatch = (i: ItemSummary) =>
-      !q ||
-      i.name.toLowerCase().includes(q) ||
-      i.uris.some((u) => u.toLowerCase().includes(q)) ||
-      (this.policy.search.expose_usernames && (i.username ?? "").toLowerCase().includes(q));
+    const shownMatch = (i: ItemSummary) => {
+      const hosts = domainsOf(i);
+      if (domain && !hosts.some((h) => h === domain || h.endsWith(`.${domain}`))) return false;
+      return !q ||
+        i.name.toLowerCase().includes(q) ||
+        hosts.some((h) => h.includes(q)) ||
+        (this.policy.search.expose_usernames && (i.username ?? "").toLowerCase().includes(q));
+    };
     const visible = raw.filter((i) => this.engine.isVisible(i) && shownMatch(i));
     const max = this.policy.search.max_results;
     const results = visible.slice(0, max).map((i) => {
@@ -105,7 +111,7 @@ export class Broker {
       request_id: requestId,
       tool: "search_logins",
       event: "released",
-      detail: `query=${JSON.stringify(args.query ?? null)} domain=${JSON.stringify(args.domain ?? null)} results=${results.length}`,
+      detail: `query=${JSON.stringify(args.query ?? null)} domain=${JSON.stringify(domain)} results=${results.length}`,
     });
     return { results, truncated: visible.length > max };
   }
@@ -132,7 +138,7 @@ export class Broker {
     decision: Decision,
     agentReason: string,
     extra: { fields?: string[]; changes?: Record<string, string> } = {},
-  ): Promise<string> {
+  ): Promise<{ via: string; commitGrant?: () => void }> {
     const auditItems = items.map((i) => ({ id: i.id, name: i.name, scope: decision.scopes[i.id] }));
     this.audit.write({
       request_id: requestId,
@@ -147,7 +153,7 @@ export class Broker {
     if (decision.outcome === "deny") {
       throw new DeniedError(`denied by policy: ${decision.reasons.join("; ")}`, requestId);
     }
-    if (decision.outcome === "allow") return "policy";
+    if (decision.outcome === "allow") return { via: "policy" };
 
     const grantsOn = !!decision.grantable && !!extra.fields?.length && this.policy.approval.grants.durations_minutes.length > 0;
     if (grantsOn) {
@@ -163,7 +169,7 @@ export class Broker {
           approver: "grant",
           detail: `covered by grant #${g.id} (approved via ${g.via} in request ${g.requestId}, expires ${new Date(g.expiresAt).toISOString()})`,
         });
-        return `grant:${g.via}`;
+        return { via: `grant:${g.via}` };
       }
     }
 
@@ -188,18 +194,42 @@ export class Broker {
       approver: result.via,
       detail: grantMinutes !== undefined ? `approved for ${grantMinutes} minutes for the same items and fields` : result.note,
     });
-    if (grantMinutes !== undefined) {
-      this.grants.add({
+    if (!result.approved) throw new DeniedError(`the user did not approve this request (${result.note ?? result.via})`, requestId);
+    if (grantMinutes === undefined) return { via: result.via };
+    // A failed or stale read must never leave a reusable approval behind.
+    return {
+      via: result.via,
+      commitGrant: () => this.grants.add({
         itemIds: items.map((i) => i.id),
         fields: extra.fields!,
         minutes: grantMinutes,
         via: result.via,
         requestId,
         labels: items.map((i) => i.name),
-      });
+      }),
+    };
+  }
+
+  private async approvedItem(expected: ItemSummary, requestId: string, tool: string) {
+    const full = await this.vault.getItem(expected.id);
+    // All policy inputs and human-visible metadata must still match. Running evaluateRead
+    // again would double-count the rate reservation already made for this request.
+    if (full) {
+      const { password, notes, totpSeed, ...current } = full;
+      if (isDeepStrictEqual(current, expected)) return full;
     }
-    if (!result.approved) throw new DeniedError(`the user did not approve this request (${result.note ?? result.via})`, requestId);
-    return result.via;
+    const reason = "login changed or disappeared during approval; request it again";
+    this.audit.write({ request_id: requestId, tool, event: "denied", reasons: [reason] });
+    throw new DeniedError(reason, requestId);
+  }
+
+  private approvedCode(seed: string, requestId: string) {
+    // Looking up the ID again could generate a code from a different revision.
+    try {
+      return generateTotp(seed);
+    } catch {
+      throw new DeniedError("could not generate a TOTP code", requestId);
+    }
   }
 
   async requestCredentials(args: { item_ids: string[]; fields: SecretField[]; reason: string }) {
@@ -219,23 +249,23 @@ export class Broker {
   }
 
   private async releaseCredentials(requestId: string, tool: string, items: ItemSummary[], fields: SecretField[], decision: Decision, reason: string) {
-    const via = await this.gate(requestId, tool, items.length > 1 ? `Read ${items.length} logins` : "Read login", items, decision, reason, { fields });
+    const { via, commitGrant } = await this.gate(requestId, tool, items.length > 1 ? `Read ${items.length} logins` : "Read login", items, decision, reason, { fields });
 
     const out = [];
     for (const s of items) {
-      const full = await this.vault.getItem(s.id);
-      if (!full) throw new DeniedError(`item ${s.id} disappeared from the vault`, requestId);
+      const full = await this.approvedItem(s, requestId, tool);
       const entry: Record<string, unknown> = { id: full.id, name: full.name };
       for (const f of fields) {
         if (f === "username") entry.username = full.username;
         else if (f === "password") entry.password = full.password;
         else if (f === "uris") entry.uris = full.uris;
         else if (f === "notes") entry.notes = full.notes;
-        else if (f === "totp") entry.totp = full.totpSeed ? await this.vault.getTotp(full.id) : null;
+        else if (f === "totp") entry.totp = full.totpSeed ? this.approvedCode(full.totpSeed, requestId) : null;
       }
       out.push(entry);
     }
     this.audit.write({ request_id: requestId, tool, event: "released", items: items.map((i) => ({ id: i.id, name: i.name })), fields, approver: via });
+    commitGrant?.();
     return { request_id: requestId, approved_by: via, items: out };
   }
 
@@ -258,10 +288,12 @@ export class Broker {
   }
 
   private async releaseTotp(requestId: string, tool: string, item: ItemSummary, decision: Decision, reason: string) {
-    const via = await this.gate(requestId, tool, "Get 2FA code", [item], decision, reason, { fields: ["totp"] });
-    const code = await this.vault.getTotp(item.id);
+    const { via, commitGrant } = await this.gate(requestId, tool, "Get 2FA code", [item], decision, reason, { fields: ["totp"] });
+    const full = await this.approvedItem(item, requestId, tool);
+    const code = full.totpSeed ? this.approvedCode(full.totpSeed, requestId) : null;
     if (!code) throw new DeniedError("could not generate a TOTP code", requestId);
     this.audit.write({ request_id: requestId, tool, event: "released", items: [{ id: item.id, name: item.name }], fields: ["totp"], approver: via });
+    commitGrant?.();
     return { request_id: requestId, approved_by: via, id: item.id, name: item.name, code: code.code, expires_in_seconds: code.expiresIn };
   }
 
@@ -326,7 +358,7 @@ export class Broker {
         }
       }
     }
-    return this.gate(requestId, tool, action, [target], decision, reason, { changes });
+    return (await this.gate(requestId, tool, action, [target], decision, reason, { changes })).via;
   }
 
   async createLogin(args: Omit<NewLogin, "folderId"> & { folder?: string | null; reason: string }) {

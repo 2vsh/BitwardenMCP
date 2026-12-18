@@ -5,6 +5,7 @@ version: 1
 
 approval:
   # Tried in order. "elicitation" = approve/deny prompt inside your MCP client (e.g. Claude Code).
+  # Remote HTTP skips elicitation. Configure web, telegram or ntfy for independent approval.
   # "web" = local page at http://127.0.0.1:<port>, used when the client can't show prompts.
   channels: [elicitation, web]
   timeout_seconds: 120          # unanswered requests are denied

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -100,6 +100,18 @@ describe("FileVaultStore", () => {
       writeFileSync(join(dir, "vault.json"), JSON.stringify(h));
       await expect(new FileVaultStore(dir).unlock(PW)).rejects.toThrow(/KDF|minimum/);
     }
+  });
+
+  it.each(["items", "trash"])("preserves the original vault when %s cannot be listed during rotation", async (where) => {
+    const store = new FileVaultStore(dir);
+    const s = await store.create(PW, FAST);
+    const id = s.write(null, { name: "A", folder: null, uris: [], username: null, reprompt: false }, { password: "original", notes: null, totp: null });
+    const backup = join(dir, "temporarily-unavailable");
+    renameSync(join(dir, where), backup);
+    await expect(s.changePassword("a brand new passphrase", FAST)).rejects.toThrow(/ENOENT/);
+    renameSync(backup, join(dir, where));
+    expect(readdirSync(join(dir, ".."))).toEqual(["vault"]);
+    expect((await store.unlock(PW))?.readSecret(id)?.password).toBe("original");
   });
 
   it("changes the password and re-encrypts everything", async () => {

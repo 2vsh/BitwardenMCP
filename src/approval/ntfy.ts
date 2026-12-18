@@ -25,9 +25,12 @@ function safeEqual(a: string, b: string): boolean {
   return ab.length === bb.length && timingSafeEqual(ab, bb);
 }
 
-/** Notification text. Exported for tests. */
+/** Shared by ntfy and Telegram. Keep proposed values on the owner-controlled approval page. */
 export function pushText(req: ApprovalRequest, includeDetails: boolean): string {
-  if (includeDetails) return describeRequest(req);
+  if (includeDetails) {
+    const changes = req.changes && Object.fromEntries(Object.keys(req.changes).map((field) => [field, "(value hidden)"]));
+    return describeRequest({ ...req, changes });
+  }
   const n = req.items.length;
   return `${req.action}: ${n} item${n === 1 ? "" : "s"}. Details are hidden in push notifications by your policy.`;
 }

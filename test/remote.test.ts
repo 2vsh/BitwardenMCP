@@ -59,6 +59,7 @@ describe("remote mode (Streamable HTTP + OAuth 2.1)", () => {
   let statePath: string;
   let remote: ReturnType<typeof createRemoteApp>;
   const audit: AuditEvent[] = [];
+  const web = new StaticChannel(false, "web");
 
   beforeAll(async () => {
     const port = await freePort();
@@ -68,7 +69,7 @@ describe("remote mode (Streamable HTTP + OAuth 2.1)", () => {
       policy,
       vault: demoVault(),
       audit: { write: (e) => audit.push(e) },
-      channels: { web: new StaticChannel(false, "web") },
+      channels: { web },
       version: "test",
     });
     const l = await remote.listen();
@@ -285,18 +286,21 @@ describe("remote mode (Streamable HTTP + OAuth 2.1)", () => {
     await client.close();
   });
 
-  it("asks for approval in-chat over HTTP (elicitation), and falls back when the client can't", async () => {
+  it("requires independent approval even when a remote client would approve its own request", async () => {
     const { tokens } = await connectFlow("full");
     const args = { name: "request_credentials", arguments: { item_ids: [IDS.staging], fields: ["password"], reason: "check staging" } };
-    const yes = await mcpClient(tokens.access_token, "approve");
-    const ok = await yes.client.callTool(args);
-    expect(JSON.parse(text(ok)).items[0].password).toBe("demo-staging-pw");
-    expect(JSON.parse(text(ok)).approved_by).toBe("elicitation");
-    const no = await mcpClient(tokens.access_token);
-    const denied = await no.client.callTool(args);
-    expect(denied.isError).toBe(true); // fallback "web" channel in this test always denies
-    await yes.client.close();
-    await no.client.close();
+    for (const answer of ["approve", undefined] as const) {
+      const { client } = await mcpClient(tokens.access_token, answer);
+      try {
+        const before = web.seen.length;
+        const denied = await client.callTool(args);
+        expect(denied.isError).toBe(true);
+        expect(text(denied)).not.toContain("demo-staging-pw");
+        expect(web.seen).toHaveLength(before + 1);
+      } finally {
+        await client.close();
+      }
+    }
   });
 
   it("binds a session to the grant that opened it", async () => {

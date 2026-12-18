@@ -7,7 +7,6 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { ElicitationChannel } from "../approval/elicitation.js";
 import { ApprovalRouter, type ApprovalChannel } from "../approval/types.js";
 import { GrantStore } from "../approval/grants.js";
 import { withActor, type AuditSink } from "../audit/log.js";
@@ -26,7 +25,7 @@ export interface RemoteServerOptions {
   /** Lock state, for the vault_status / lock_vault tools. */
   session?: VaultSession;
   audit: AuditSink;
-  /** Non-elicitation channels by name (web, ntfy, telegram). Elicitation is created per session. */
+  /** Owner-controlled channels by name (web, ntfy, telegram). */
   channels: Partial<Record<string, ApprovalChannel>>;
   /** Phone push channels asked alongside the primary channel (policy.approval.push). */
   alsoNotify?: ApprovalChannel[];
@@ -79,6 +78,15 @@ export function createRemoteApp(opts: RemoteServerOptions) {
   const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(resource);
   const identities = identitiesOf(opts.policy);
   const allowedIps = remote.allowed_client_ips ? blockListFrom(remote.allowed_client_ips) : null;
+
+  // The remote caller controls elicitation responses. Only independent owner channels
+  // may authorize a request. ApprovalRouter denies if none are available.
+  const channels = opts.policy.approval.channels.flatMap((c): ApprovalChannel[] => {
+    if (c === "elicitation") return [];
+    const ch = opts.channels[c];
+    return ch ? [ch] : [];
+  });
+  const router = new ApprovalRouter(channels, opts.policy.approval.timeout_seconds * 1000, opts.alsoNotify ?? []);
 
   // One engine per identity, shared by all of its sessions, so rate limits hold across reconnects.
   const grants = opts.grants ?? new GrantStore();
@@ -215,12 +223,6 @@ export function createRemoteApp(opts: RemoteServerOptions) {
     }
 
     const server = new McpServer({ name: "bitwarden-mcp", version: opts.version }, { capabilities: { tools: {} } });
-    const channels = opts.policy.approval.channels.flatMap((c): ApprovalChannel[] => {
-      if (c === "elicitation") return [new ElicitationChannel(server.server)];
-      const ch = opts.channels[c];
-      return ch ? [ch] : [];
-    });
-    const router = new ApprovalRouter(channels, opts.policy.approval.timeout_seconds * 1000, opts.alsoNotify ?? []);
     const actor = { identity: identityName, client_id: auth.clientId, client_name: auth.extra?.clientName as string | undefined };
     registerTools(server, new Broker(entry.policy, opts.vault, router, withActor(opts.audit, actor), entry.engine, entry.grants), opts.session);
 

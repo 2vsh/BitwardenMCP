@@ -52,6 +52,34 @@ describe("broker", () => {
     expect(msg(ea)).toBe(msg(eb));
   });
 
+  it.each(["password", "totp"] as const)("refuses a stale %s approval and discards its timed grant", async (field) => {
+    const { broker, vault, channel } = setup({ policyText: examplePolicyText.replaceAll("approval: auto", "approval: manual") });
+    channel.request = async () => {
+      await vault.update(IDS.github, { uris: ["https://chase.com"] });
+      return { approved: true, via: "static", grantMinutes: 15 };
+    };
+    const read = field === "password"
+      ? broker.requestCredentials({ item_ids: [IDS.github], fields: [field], reason: "login" })
+      : broker.getTotp({ item_id: IDS.github, reason: "login" });
+    await expect(read).rejects.toThrow(/changed or disappeared/);
+    expect(broker.grants.active()).toEqual([]);
+  });
+
+  it("generates codes from the checked snapshot without fetching the item again", async () => {
+    const { broker, vault } = setup();
+    vault.getTotp = async () => { throw new Error("unexpected second lookup"); };
+    await expect(broker.getTotp({ item_id: IDS.github, reason: "login" })).resolves.toHaveProperty("code");
+    const r = await broker.requestCredentials({ item_ids: [IDS.github], fields: ["totp"], reason: "login" });
+    expect(r.items[0]).toHaveProperty("totp.code");
+  });
+
+  it("refuses unsupported seeds without delegating to a second vault lookup", async () => {
+    const { broker, vault } = setup();
+    await vault.update(IDS.github, { totp: "steam://JBSWY3DPEHPK3PXP" });
+    vault.getTotp = async () => ({ code: "wrong", expiresIn: 10 });
+    await expect(broker.getTotp({ item_id: IDS.github, reason: "login" })).rejects.toThrow("could not generate a TOTP code");
+  });
+
   it("gives the current TOTP code but never the seed", async () => {
     const { broker } = setup();
     const r = await broker.getTotp({ item_id: IDS.github, reason: "2FA prompt" });

@@ -20,12 +20,17 @@ export function policyForIdentity(policy: Policy, identity: IdentityConfig): Pol
   const allowed = identity.scopes ? new Set(identity.scopes) : null;
   return {
     ...policy,
+    // Forced manual reads require fresh approval. Suppress timed options in list_scopes too.
+    approval: identity.force_manual
+      ? { ...policy.approval, grants: { ...policy.approval.grants, durations_minutes: [] } }
+      : policy.approval,
     scopes: policy.scopes.map((s) => {
       if (allowed && !allowed.has(s.name)) {
         return { ...s, approval: "deny" as const, writes: { create: "deny" as const, edit: "deny" as const, delete: "deny" as const } };
       }
       return {
         ...s,
+        allow_grants: !identity.force_manual && s.allow_grants,
         approval: identity.force_manual && s.approval === "auto" ? ("manual" as const) : s.approval,
         writes: identity.allow_writes ? s.writes : { create: "deny" as const, edit: "deny" as const, delete: "deny" as const },
       };
